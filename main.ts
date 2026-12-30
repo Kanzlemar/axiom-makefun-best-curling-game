@@ -1,1 +1,1 @@
-// MakeFun curling game entry
+// MakeFun autonomous entry

@@ -1,635 +1,491 @@
-// Canvas renderer for Frostline Curling Club: top-down sheet, stones, HUD, and overlays.
-// Draws only from state; no game rules live here.
+import { HOUSE, SHEET, STONE, clamp, distanceToButton, inHouse } from './physics.js';
+import { CONFIG, PHASE, TEAM, getShotLabel, otherTeam } from './state.js';
 
-import { SHEET, RULES, TEAM_RED, TEAM_YELLOW, stonesLeft, formatScore, currentStone } from './state.js';
-import { STONE_R } from './physics.js';
+const VIEW = { width: 1280, height: 800 };
+const CAMERA = { x: 170, y: 28, scale: 0.455 };
 
-const W = SHEET.width;
-const H = SHEET.height;
-
-const COLORS = {
-  ice: '#d7ebf6',
-  iceShadow: '#bfd7e6',
-  border: '#f3f8fb',
-  lineRed: '#cc3f3f',
-  lineBlue: '#2f74c4',
-  ringBlue: '#2f7fd6',
-  ringWhite: '#f7fbfd',
-  ringRed: '#d94a4a',
-  text: '#1a2a33',
-  textLight: '#edf6fb',
-  muted: '#5f7482',
-  panel: 'rgba(10, 24, 36, 0.84)',
-  panelLight: 'rgba(245, 250, 253, 0.9)',
-  red: '#e24b4b',
-  redDark: '#9f2f2f',
-  yellow: '#f0c83a',
-  yellowDark: '#b88910',
-  broom: '#d98b3a',
-  broomHead: '#5a4638',
-  trail: 'rgba(90, 235, 255, 0.72)',
-  trailGlow: 'rgba(90, 235, 255, 0.24)',
-};
-
-function teamColor(team) {
-  return team === TEAM_RED ? COLORS.red : COLORS.yellow;
+function worldToScreen(x, y) {
+  return {
+    x: CAMERA.x + (x - 0) * CAMERA.scale,
+    y: CAMERA.y + y * CAMERA.scale,
+  };
 }
-function teamDark(team) {
-  return team === TEAM_RED ? COLORS.redDark : COLORS.yellowDark;
+
+function stoneScreenRadius() {
+  return STONE.radius * CAMERA.scale;
 }
-function teamName(team) {
-  return team === TEAM_RED ? 'Red' : 'Yellow';
+
+function clear(ctx) {
+  ctx.clearRect(0, 0, VIEW.width, VIEW.height);
+  const bg = ctx.createLinearGradient(0, 0, 0, VIEW.height);
+  bg.addColorStop(0, '#f4f9fc');
+  bg.addColorStop(1, '#dbe8f0');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+}
+
+function drawSheet(ctx) {
+  const p0 = worldToScreen(0, SHEET.top);
+  const p1 = worldToScreen(SHEET.width, SHEET.bottom);
+  const w = p1.x - p0.x;
+  const h = p1.y - p0.y;
+  const r = 22;
+
+  ctx.save();
+  roundRect(ctx, p0.x, p0.y, w, h, r);
+  const ice = ctx.createLinearGradient(p0.x, p0.y, p0.x + w, p0.y + h);
+  ice.addColorStop(0, '#fbfdff');
+  ice.addColorStop(0.35, '#eef7fc');
+  ice.addColorStop(0.5, '#fbfeff');
+  ice.addColorStop(1, '#e6f1f8');
+  ctx.fillStyle = ice;
+  ctx.fill();
+  ctx.strokeStyle = '#7f9fb5';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  ctx.save();
+  ctx.clip();
+  for (let i = -200; i < w + h; i += 34) {
+    ctx.strokeStyle = 'rgba(165, 201, 223, 0.2)';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(p0.x + i, p0.y);
+    ctx.lineTo(p0.x + i - h, p0.y + h);
+    ctx.stroke();
+  }
+  for (let i = 40; i < h; i += 120) {
+    ctx.fillStyle = 'rgba(255,255,255,0.42)';
+    ctx.fillRect(p0.x, p0.y + i, w, 2);
+  }
+  ctx.restore();
+
+  const tee = worldToScreen(SHEET.centerX, SHEET.teeY);
+  const ringColors = ['#1f6fb2', '#f4f8fb', '#d94843', '#ffffff'];
+  for (let i = 0; i < HOUSE.radii.length; i += 1) {
+    const radius = HOUSE.radii[i] * CAMERA.scale;
+    ctx.beginPath();
+    ctx.arc(tee.x, tee.y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = ringColors[i];
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(28, 52, 74, 0.22)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = '#cf4f57';
+  ctx.lineWidth = 2.8;
+  line(ctx, worldToScreen(0, SHEET.teeY), worldToScreen(SHEET.width, SHEET.teeY));
+  ctx.strokeStyle = '#2f79b8';
+  line(ctx, worldToScreen(SHEET.centerX, SHEET.top), worldToScreen(SHEET.centerX, SHEET.bottom));
+
+  ctx.strokeStyle = '#3f6f97';
+  ctx.lineWidth = 3.4;
+  line(ctx, worldToScreen(0, SHEET.hogFar), worldToScreen(SHEET.width, SHEET.hogFar));
+  line(ctx, worldToScreen(0, SHEET.hogNear), worldToScreen(SHEET.width, SHEET.hogNear));
+  line(ctx, worldToScreen(0, SHEET.bottom - 8), worldToScreen(SHEET.width, SHEET.bottom - 8));
+
+  drawHack(ctx, worldToScreen(SHEET.centerX - 22, SHEET.hackY));
+  drawHack(ctx, worldToScreen(SHEET.centerX + 22, SHEET.hackY));
+
+  ctx.fillStyle = 'rgba(45, 72, 96, 0.72)';
+  ctx.font = '800 13px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('HOG LINE', p0.x + 10, worldToScreen(0, SHEET.hogFar).y - 8);
+  ctx.fillText('HOG LINE', p0.x + 10, worldToScreen(0, SHEET.hogNear).y - 8);
+  ctx.textAlign = 'center';
+  ctx.fillText('HOME END', tee.x, p1.y - 14);
+
+  ctx.restore();
 }
 
 function roundRect(ctx, x, y, w, h, r) {
-  const rr = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rr);
-  ctx.arcTo(x + w, y + h, x, y + h, rr);
-  ctx.arcTo(x, y + h, x, y, rr);
-  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
   ctx.closePath();
 }
 
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
+function line(ctx, a, b) {
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+}
 
-  function clear() {
-    ctx.clearRect(0, 0, W, H);
-  }
+function drawHack(ctx, p) {
+  ctx.save();
+  ctx.strokeStyle = '#5a7288';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(p.x - 10, p.y);
+  ctx.lineTo(p.x + 10, p.y);
+  ctx.lineTo(p.x + 10, p.y + 10);
+  ctx.stroke();
+  ctx.restore();
+}
 
-  function drawSheet() {
-    // Ice base
-    ctx.fillStyle = COLORS.ice;
-    ctx.fillRect(0, 0, W, H);
+function drawAimGuide(ctx, state) {
+  if (state.phase !== PHASE.aiming && state.phase !== PHASE.power) return;
+  const start = worldToScreen(SHEET.centerX, STONE.launchY);
+  const aimX = SHEET.centerX + state.aim * STONE.maxAimOffset;
+  const end = worldToScreen(aimX, SHEET.teeY);
+  const control = worldToScreen(SHEET.centerX + state.aim * STONE.maxAimOffset * 0.35, 860);
+  const color = state.turnTeam === TEAM.red.id ? 'rgba(217,83,79,0.9)' : 'rgba(214,168,20,0.95)';
 
-    // subtle frost bands
-    for (let i = 0; i < 8; i += 1) {
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.28)' : 'rgba(150,190,214,0.10)';
-      ctx.fillRect(0, i * 100, W, 50);
-    }
-    // pebble texture dots (deterministic)
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
-    for (let y = 30; y < H - 30; y += 26) {
-      for (let x = SHEET.margin + 20 + ((y % 52) ? 13 : 0); x < W - SHEET.margin - 20; x += 26) {
-        ctx.fillRect(x, y, 2, 2);
-      }
-    }
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.5;
+  ctx.setLineDash([8, 8]);
+  ctx.beginPath();
+  ctx.moveTo(start.x, start.y);
+  ctx.quadraticCurveTo(control.x, control.y, end.x, end.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
 
-    // Sheet boundary
-    ctx.strokeStyle = '#b8ccd8';
-    ctx.lineWidth = 4;
-    roundRect(ctx, SHEET.margin, 20, W - SHEET.margin * 2, H - 40, 18);
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(start.x, start.y, stoneScreenRadius() + 3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(end.x, end.y, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBroom(ctx, stone) {
+  if (!stone.active || stone.removed) return;
+  const p = worldToScreen(stone.x, stone.y);
+  const r = stoneScreenRadius();
+  ctx.save();
+  if (stone.swept > 0.02) {
+    ctx.fillStyle = `rgba(255, 244, 170, ${0.18 + stone.swept * 0.28})`;
+    ctx.beginPath();
+    ctx.ellipse(p.x - 2, p.y + r + 18, 34, 14, -0.15, 0, Math.PI * 2);
     ctx.fill();
 
-    // Center line
-    ctx.strokeStyle = 'rgba(80,120,150,0.18)';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([10, 10]);
-    ctx.beginPath();
-    ctx.moveTo(SHEET.centerX, 30);
-    ctx.lineTo(SHEET.centerX, H - 30);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Hog line
-    ctx.strokeStyle = COLORS.lineRed;
-    ctx.lineWidth = 6;
-    ctx.beginPath();
-    ctx.moveTo(SHEET.margin + 20, SHEET.hogY);
-    ctx.lineTo(W - SHEET.margin - 20, SHEET.hogY);
-    ctx.stroke();
-    ctx.fillStyle = '#4f6675';
-    ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('HOG LINE', SHEET.margin + 28, SHEET.hogY - 12);
-
-    // Back line
-    ctx.strokeStyle = '#7a8f9d';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(SHEET.centerX - 150, SHEET.backY);
-    ctx.lineTo(SHEET.centerX + 150, SHEET.backY);
-    ctx.stroke();
-
-    // Tee line across house
-    ctx.strokeStyle = COLORS.lineBlue;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(SHEET.centerX - SHEET.house.r12 - 20, SHEET.house.y);
-    ctx.lineTo(SHEET.centerX + SHEET.house.r12 + 20, SHEET.house.y);
-    ctx.stroke();
-
-    // House rings (12, 8, 4, button)
-    const h = SHEET.house;
-    const rings = [
-      { r: h.r12, color: COLORS.ringBlue },
-      { r: h.r8, color: COLORS.ringWhite },
-      { r: h.r4, color: COLORS.ringRed },
-      { r: h.rButton, color: COLORS.ringWhite },
-    ];
-    for (const ring of rings) {
-      ctx.beginPath();
-      ctx.arc(h.x, h.y, ring.r, 0, Math.PI * 2);
-      ctx.fillStyle = ring.color;
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(25,45,60,0.28)';
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
-    }
-    // Button dot
-    ctx.beginPath();
-    ctx.arc(h.x, h.y, 3, 0, Math.PI * 2);
-    ctx.fillStyle = '#6a7f8f';
-    ctx.fill();
-
-    // Hack / delivery area
-    ctx.fillStyle = 'rgba(60,80,95,0.16)';
-    roundRect(ctx, SHEET.centerX - 70, SHEET.hackY - 10, 140, 52, 8);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(60,80,95,0.35)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    ctx.fillStyle = COLORS.muted;
-    ctx.textAlign = 'center';
-    ctx.font = '15px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillText('HACK', SHEET.centerX, SHEET.hackY + 58);
-  }
-
-  function drawSweepTrail(state) {
-    const trail = state.sweepTrail;
-    if (!trail || trail.length < 2) return;
-    ctx.save();
-    for (let i = 1; i < trail.length; i += 1) {
-      const p0 = trail[i - 1];
-      const p1 = trail[i];
-      const alpha = Math.max(0, 0.72 - p1.age * 0.18);
-      if (alpha <= 0) continue;
-      ctx.strokeStyle = `rgba(80, 220, 255, ${alpha * 0.35})`;
-      ctx.lineWidth = 24;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.lineTo(p1.x, p1.y);
-      ctx.stroke();
-
-      ctx.strokeStyle = `rgba(120, 235, 255, ${alpha})`;
-      ctx.lineWidth = 12;
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.lineTo(p1.x, p1.y);
-      ctx.stroke();
-
-      ctx.strokeStyle = `rgba(225, 250, 255, ${alpha * 0.85})`;
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(p0.x - 7, p0.y);
-      ctx.lineTo(p1.x - 7, p1.y);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(p0.x + 7, p0.y);
-      ctx.lineTo(p1.x + 7, p1.y);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  function drawAimGuide(state) {
-    if (state.phase !== 'aiming') return;
-    const stone = currentStone(state);
-    if (!stone) return;
-    const x = stone.x;
-    const y = stone.y;
-    const aimX = state.input.aimX;
-    const aimAngle = Math.atan2(SHEET.house.y - y, aimX - x);
-    const power = state.input.power;
-    const len = 120 + power * 260;
-    const tx = x + Math.cos(aimAngle) * len;
-    const ty = y + Math.sin(aimAngle) * len;
-
-    // guide line
-    ctx.save();
-    ctx.strokeStyle = 'rgba(20, 55, 80, 0.45)';
-    ctx.lineWidth = 3.5;
-    ctx.setLineDash([12, 8]);
-    ctx.beginPath();
-    ctx.moveTo(x, y - STONE_R - 2);
-    ctx.lineTo(tx, ty);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    // power dots
-    for (let i = 1; i <= 8; i += 1) {
-      const t = i / 8;
-      const dx = x + (tx - x) * t;
-      const dy = (y - STONE_R - 2) + (ty - (y - STONE_R - 2)) * t;
-      ctx.beginPath();
-      ctx.arc(dx, dy, 3, 0, Math.PI * 2);
-      ctx.fillStyle = t <= power ? 'rgba(235,106,90,0.75)' : 'rgba(30,60,80,0.20)';
-      ctx.fill();
-    }
-
-    // target ghost
-    ctx.beginPath();
-    ctx.arc(tx, ty, STONE_R, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(40,70,95,0.25)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // curl hint arrow
-    const curlDir = state.input.spin;
-    const midX = x + Math.cos(aimAngle) * (len * 0.55);
-    const midY = y + Math.sin(aimAngle) * (len * 0.55);
-    const perpX = -Math.sin(aimAngle) * curlDir * 36;
-    const perpY = Math.cos(aimAngle) * curlDir * 36;
-    ctx.strokeStyle = 'rgba(58, 127, 202, 0.8)';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(midX - perpX * 0.4, midY - perpY * 0.4);
-    ctx.quadraticCurveTo(midX + Math.cos(aimAngle) * 20, midY + Math.sin(aimAngle) * 20, midX + perpX, midY + perpY);
-    ctx.stroke();
-    // arrow head
-    ctx.fillStyle = 'rgba(58, 127, 202, 0.8)';
-    ctx.beginPath();
-    ctx.arc(midX + perpX, midY + perpY, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  function drawStone(stone, ghost = false) {
-    const { x, y, team } = stone;
-    ctx.save();
-    if (ghost) ctx.globalAlpha = 0.45;
-
-    ctx.beginPath();
-    ctx.ellipse(x + 4, y + 5, STONE_R + 2, STONE_R - 1, 0, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(15,25,35,0.22)';
-    ctx.fill();
-
-    const grad = ctx.createRadialGradient(x - 6, y - 7, 4, x, y, STONE_R + 1);
-    grad.addColorStop(0, '#fbfcfc');
-    grad.addColorStop(0.55, '#c2cace');
-    grad.addColorStop(1, '#7b868d');
-    ctx.beginPath();
-    ctx.arc(x, y, STONE_R, 0, Math.PI * 2);
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.strokeStyle = '#5a676f';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(x, y, STONE_R - 5, 0, Math.PI * 2);
-    ctx.strokeStyle = teamDark(team);
-    ctx.lineWidth = 4.5;
-    ctx.stroke();
-
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(-0.35);
-    ctx.fillStyle = teamColor(team);
-    roundRect(ctx, -11, -5, 22, 10, 4);
-    ctx.fill();
-    ctx.strokeStyle = teamDark(team);
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.fillStyle = teamColor(team);
-    ctx.fillRect(-3, -STONE_R + 2, 6, 8);
-    ctx.strokeRect(-3, -STONE_R + 2, 6, 8);
-    ctx.restore();
-
-    // team label dot highlight
-    ctx.beginPath();
-    ctx.arc(x - 5, y - 5, 3, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  function drawStones(state) {
-    // draw inactive current stone as ghost at hack
-    const cur = currentStone(state);
-    for (const stone of state.stones) {
-      if (!stone.active) continue;
-      drawStone(stone, false);
-    }
-    if (cur && !cur.active && state.phase === 'aiming') {
-      drawStone({ ...cur, active: true }, true);
-    }
-  }
-
-  function drawBroom(state) {
-    const stone = state.stones.find((s) => s.active && !s.stopped && s.delivered);
-    const aiming = state.phase === 'aiming' ? currentStone(state) : null;
-    let bx;
-    let by;
-    let sweeping = false;
-    if (stone) {
-      bx = stone.x + 26;
-      by = stone.y + 34;
-      sweeping = !!stone.sweeping || state.input.sweeping;
-    } else if (aiming && (state.demo === 'midend' || state.input.sweeping)) {
-      const tip = state.sweepTrail && state.sweepTrail.length ? state.sweepTrail[state.sweepTrail.length - 1] : null;
-      bx = tip ? tip.x + 24 : aiming.x + 26;
-      by = tip ? tip.y + 10 : 560;
-      sweeping = state.input.sweeping;
-    } else if (aiming && state.demo === 'midend') {
-      bx = SHEET.centerX + 190;
-      by = 520;
-      sweeping = false;
-    } else {
-      return;
-    }
-
-    ctx.save();
-    ctx.translate(bx, by);
-    ctx.rotate(-0.45);
-    ctx.strokeStyle = '#c8ced3';
-    ctx.lineWidth = 6;
+    ctx.strokeStyle = `rgba(255, 236, 120, ${0.35 + stone.swept * 0.55})`;
+    ctx.lineWidth = 7;
     ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(0, -58);
-    ctx.lineTo(0, 8);
+    ctx.moveTo(p.x - 28, p.y + r + 22);
+    ctx.lineTo(p.x - 4, p.y + r + 8);
+    ctx.lineTo(p.x + 22, p.y + r + 22);
     ctx.stroke();
-    ctx.strokeStyle = COLORS.broom;
-    ctx.lineWidth = 7;
-    ctx.beginPath();
-    ctx.moveTo(0, -52);
-    ctx.lineTo(0, -28);
-    ctx.stroke();
-    ctx.fillStyle = sweeping ? '#ffd86a' : '#4f3f38';
-    roundRect(ctx, -20, 8, 40, 15, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#2f2622';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    if (sweeping) {
-      ctx.fillStyle = 'rgba(120,235,255,0.34)';
-      roundRect(ctx, -28, 20, 56, 20, 8);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(170,245,255,0.75)';
-      ctx.lineWidth = 2;
+
+    ctx.strokeStyle = `rgba(90, 165, 220, ${0.22 + stone.swept * 0.25})`;
+    ctx.lineWidth = 2.2;
+    for (let i = 0; i < 4; i += 1) {
       ctx.beginPath();
-      ctx.moveTo(-14, 24); ctx.lineTo(-10, 38);
-      ctx.moveTo(0, 24); ctx.lineTo(0, 40);
-      ctx.moveTo(14, 24); ctx.lineTo(10, 38);
+      ctx.moveTo(p.x - 20 + i * 10, p.y + r + 24);
+      ctx.lineTo(p.x - 28 + i * 10, p.y + r + 46);
       ctx.stroke();
     }
-    ctx.restore();
-
-    if (sweeping && (stone || state.demo === 'midend')) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(175, 245, 255, 0.96)';
-      ctx.font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText('SWEEP!', bx + 20, by - 14);
-      ctx.restore();
-    }
   }
+  ctx.translate(p.x + r + 18, p.y + r + 10);
+  ctx.rotate(-0.35);
+  ctx.fillStyle = '#6f5237';
+  ctx.fillRect(-2.5, -36, 5, 44);
+  ctx.fillStyle = '#1f8fce';
+  ctx.fillRect(-15, 6, 30, 11);
+  ctx.fillStyle = '#d8f1ff';
+  ctx.fillRect(-13, 8, 26, 6);
+  ctx.strokeStyle = 'rgba(18,45,70,0.25)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(-15, 6, 30, 11);
+  ctx.restore();
+}
 
-  function drawScoreboard(state) {
-    const x = 40;
-    const y = 16;
-    const w = 452;
-    const h = 98;
+function drawStone(ctx, stone) {
+  if (!stone.active || stone.removed) return;
+  const p = worldToScreen(stone.x, stone.y);
+  const r = stoneScreenRadius();
+  const team = stone.team === TEAM.red.id ? TEAM.red : TEAM.yellow;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(25, 45, 65, 0.2)';
+  ctx.beginPath();
+  ctx.ellipse(p.x + 3, p.y + 4, r * 1.04, r * 0.84, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const body = ctx.createRadialGradient(p.x - r * 0.4, p.y - r * 0.5, r * 0.2, p.x, p.y, r * 1.2);
+  body.addColorStop(0, '#9aa3ab');
+  body.addColorStop(1, '#4a535b');
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(20,30,40,0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  const face = ctx.createRadialGradient(p.x - r * 0.3, p.y - r * 0.3, r * 0.1, p.x, p.y, r * 0.85);
+  face.addColorStop(0, '#ffffff');
+  face.addColorStop(1, '#d7dfe6');
+  ctx.fillStyle = face;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r * 0.74, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = team.color;
+  ctx.lineWidth = 3.6;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r * 0.54, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = team.dark;
+  ctx.lineWidth = 3.4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(p.x, p.y - r * 0.95);
+  ctx.lineTo(p.x, p.y - r * 1.5);
+  ctx.lineTo(p.x + r * 0.58, p.y - r * 1.5);
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(20,35,50,0.82)';
+  ctx.font = '800 10px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(String(stone.label), p.x, p.y + 0.5);
+  ctx.restore();
+}
+
+function drawPowerMeter(ctx, state) {
+  const x = 1015;
+  const y = 170;
+  const w = 34;
+  const h = 430;
+  ctx.save();
+  ctx.fillStyle = 'rgba(250,252,255,0.84)';
+  roundRect(ctx, x - 20, y - 40, 92, h + 90, 12);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(24,50,74,0.12)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = '#5f7689';
+  ctx.font = '700 12px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('WEIGHT', x + w / 2, y - 16);
+
+  roundRect(ctx, x, y, w, h, 8);
+  ctx.fillStyle = '#e8eff4';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(24,50,74,0.16)';
+  ctx.stroke();
+
+  const grad = ctx.createLinearGradient(0, y + h, 0, y);
+  grad.addColorStop(0, '#8ecf9a');
+  grad.addColorStop(0.55, '#f2c94c');
+  grad.addColorStop(1, '#e06a5f');
+  ctx.save();
+  roundRect(ctx, x, y, w, h, 8);
+  ctx.clip();
+  ctx.fillStyle = grad;
+  ctx.fillRect(x, y, w, h);
+  ctx.restore();
+
+  const p = clamp(state.power, 0, 1);
+  const markerY = y + h - p * h;
+  ctx.strokeStyle = '#16324a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x - 8, markerY);
+  ctx.lineTo(x + w + 8, markerY);
+  ctx.stroke();
+  ctx.fillStyle = '#16324a';
+  ctx.beginPath();
+  ctx.moveTo(x + w + 10, markerY);
+  ctx.lineTo(x + w + 22, markerY - 6);
+  ctx.lineTo(x + w + 22, markerY + 6);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#5f7689';
+  ctx.font = '700 11px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.fillText('HACK', x + w / 2, y + h + 20);
+  ctx.fillText('DRAW', x + w / 2, y + h / 2 + 4);
+  ctx.fillText('TAKEOUT', x + w / 2, y - 4);
+  ctx.restore();
+}
+
+function drawTurnBadge(ctx, state) {
+  const x = 1018;
+  const y = 640;
+  ctx.save();
+  ctx.fillStyle = 'rgba(250,252,255,0.84)';
+  roundRect(ctx, x - 18, y, 88, 74, 12);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(24,50,74,0.12)';
+  ctx.stroke();
+  ctx.fillStyle = '#5f7689';
+  ctx.font = '700 12px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('TURN', x + 26, y + 20);
+  ctx.strokeStyle = '#2f7fc2';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  const dir = state.turnDir;
+  ctx.arc(x + 26, y + 46, 16, Math.PI * 0.2, Math.PI * 1.8, dir < 0);
+  ctx.stroke();
+  ctx.beginPath();
+  if (dir > 0) {
+    ctx.moveTo(x + 40, y + 40);
+    ctx.lineTo(x + 46, y + 48);
+    ctx.lineTo(x + 36, y + 50);
+  } else {
+    ctx.moveTo(x + 12, y + 40);
+    ctx.lineTo(x + 6, y + 48);
+    ctx.lineTo(x + 16, y + 50);
+  }
+  ctx.closePath();
+  ctx.fillStyle = '#2f7fc2';
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawLegend(ctx, state) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(250,252,255,0.72)';
+  roundRect(ctx, 30, 676, 360, 92, 12);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(24,50,74,0.1)';
+  ctx.stroke();
+  ctx.fillStyle = '#496174';
+  ctx.font = '700 13px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('PLAN THE END', 48, 700);
+  ctx.font = '600 12px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.fillStyle = '#617a8d';
+  ctx.fillText('Draw behind guards. Take out when open. Hammer throws last.', 48, 722);
+  const phase = state.phase === PHASE.power ? 'Locking weight...' : state.phase === PHASE.running ? (state.sweeping ? 'Sweeping! Less curl, more carry.' : 'Stone is running.') : 'Set line and weight.';
+  ctx.fillStyle = '#29465f';
+  ctx.fillText(phase, 48, 744);
+  ctx.restore();
+}
+
+function drawMessage(ctx, state) {
+  if (!state.message || state.messageTimer <= 0) return;
+  const alpha = clamp(state.messageTimer / 0.3, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, alpha);
+  ctx.font = '700 22px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.textAlign = 'center';
+  const text = state.message;
+  const metrics = ctx.measureText(text);
+  const padX = 28;
+  const w = metrics.width + padX * 2;
+  const x = VIEW.width / 2 - w / 2;
+  const y = 730;
+  ctx.fillStyle = 'rgba(22,50,74,0.84)';
+  roundRect(ctx, x, y, w, 44, 22);
+  ctx.fill();
+  ctx.fillStyle = '#f6fbff';
+  ctx.fillText(text, VIEW.width / 2, y + 28);
+  ctx.restore();
+}
+
+function drawTitleOverlay(ctx, state) {
+  if (state.phase !== PHASE.title && state.phase !== PHASE.gameOver) return;
+  ctx.save();
+  ctx.fillStyle = 'rgba(17, 38, 56, 0.18)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  const w = 560;
+  const h = state.phase === PHASE.gameOver ? 220 : 250;
+  const x = (VIEW.width - w) / 2;
+  const y = 250;
+  ctx.fillStyle = 'rgba(251, 253, 255, 0.95)';
+  roundRect(ctx, x, y, w, h, 18);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(24,50,74,0.12)';
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#16324a';
+  ctx.font = '800 52px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.fillText(state.phase === PHASE.gameOver ? 'Final Score' : 'Sheet Sense', VIEW.width / 2, y + 72);
+
+  ctx.font = '700 20px Avenir Next, Trebuchet MS, sans-serif';
+  ctx.fillStyle = '#567289';
+  if (state.phase === PHASE.gameOver) {
+    const red = state.total[TEAM.red.id];
+    const yellow = state.total[TEAM.yellow.id];
+    const line = red === yellow ? `Tie game ${red} - ${yellow}` : `${red > yellow ? 'Red' : 'Yellow'} wins ${Math.max(red, yellow)} - ${Math.min(red, yellow)}`;
+    ctx.fillText(line, VIEW.width / 2, y + 120);
+    ctx.font = '600 16px Avenir Next, Trebuchet MS, sans-serif';
+    ctx.fillText('Click or press Space to play again', VIEW.width / 2, y + 168);
+  } else {
+    ctx.fillText('A tactical curling duel on real-feeling ice.', VIEW.width / 2, y + 118);
+    ctx.font = '600 16px Avenir Next, Trebuchet MS, sans-serif';
+    ctx.fillStyle = '#60798d';
+    ctx.fillText('Aim with mouse/arrow keys. Space/click to lock power and throw.', VIEW.width / 2, y + 158);
+    ctx.fillText('Hold Space or mouse while the stone runs to sweep.', VIEW.width / 2, y + 184);
+    ctx.font = '800 18px Avenir Next, Trebuchet MS, sans-serif';
+    ctx.fillStyle = '#2f7fc2';
+    ctx.fillText('Click or press Space to start', VIEW.width / 2, y + 224);
+  }
+  ctx.restore();
+}
+
+function drawHouseDistanceHint(ctx, state) {
+  for (const stone of state.stones) {
+    if (!stone.active || stone.removed || !inHouse(stone)) continue;
+    if (distanceToButton(stone) > 30) continue;
+    const p = worldToScreen(stone.x, stone.y);
     ctx.save();
-    roundRect(ctx, x, y, w, h, 12);
-    ctx.fillStyle = COLORS.panel;
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(160,220,245,0.22)';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = '#f2f9fc';
-    ctx.font = 'bold 21px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('FROSTLINE CURLING CLUB', x + 16, y + 30);
-
-    const scoreY = y + 60;
-    function pill(px, team, score) {
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
-      roundRect(ctx, px, scoreY - 26, 124, 42, 9);
-      ctx.fill();
-      ctx.strokeStyle = teamColor(team);
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(px + 20, scoreY - 5, 10, 0, Math.PI * 2);
-      ctx.fillStyle = teamColor(team);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.fillStyle = COLORS.textLight;
-      ctx.font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText(teamName(team), px + 38, scoreY + 2);
-      ctx.textAlign = 'right';
-      ctx.font = 'bold 28px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.fillText(String(score), px + 112, scoreY + 5);
-    }
-    pill(x + 16, TEAM_RED, state.scores[TEAM_RED]);
-    pill(x + 152, TEAM_YELLOW, state.scores[TEAM_YELLOW]);
-
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#d9ecf5';
-    ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillText(`END ${state.end} / ${state.endsTotal}`, x + 296, y + 48);
-    const hammerTeam = state.hammer;
-    ctx.fillStyle = teamColor(hammerTeam);
-    ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillText(`HAMMER: ${teamName(hammerTeam).toUpperCase()}`, x + 296, y + 76);
-    // hammer icon
-    ctx.beginPath();
-    ctx.arc(x + 426, y + 70, 7, 0, Math.PI * 2);
-    ctx.fillStyle = teamColor(hammerTeam);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  function drawPowerMeter(state) {
-    const x = W - 86;
-    const y = 170;
-    const w = 34;
-    const h = 360;
-    ctx.save();
-    roundRect(ctx, x, y, w, h, 8);
-    ctx.fillStyle = COLORS.panel;
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-    ctx.stroke();
-
-    // fill
-    const p = state.input.power;
-    const fillH = Math.max(0, (h - 10) * p);
-    const grad = ctx.createLinearGradient(0, y + h, 0, y);
-    grad.addColorStop(0, '#4ecb71');
-    grad.addColorStop(0.6, '#f2c94c');
-    grad.addColorStop(1, '#eb6a5a');
-    roundRect(ctx, x + 5, y + h - 5 - fillH, w - 10, fillH, 5);
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.fillStyle = '#dceaf2';
-    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('WEIGHT', x + w / 2, y - 10);
-    ctx.fillText(`${Math.round(p * 100)}`, x + w / 2, y + h + 20);
-
-    // spin indicator
-    const sy = y + h + 52;
-    ctx.fillStyle = COLORS.panel;
-    roundRect(ctx, x - 14, sy, w + 28, 56, 8);
-    ctx.fill();
-    ctx.fillStyle = '#dceaf2';
-    ctx.font = '12px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillText('CURL', x + w / 2, sy + 18);
-    ctx.font = 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillStyle = '#9fd6ff';
-    const spinLabel = state.input.spin < -0.15 ? 'IN' : state.input.spin > 0.15 ? 'OUT' : 'FLAT';
-    ctx.fillText(spinLabel, x + w / 2, sy + 42);
-    ctx.restore();
-  }
-
-  function drawMessage(state) {
-    const y = H - 58;
-    ctx.save();
-    roundRect(ctx, W / 2 - 360, y, 720, 44, 10);
-    ctx.fillStyle = COLORS.panel;
-    ctx.fill();
-    ctx.fillStyle = COLORS.textLight;
-    ctx.font = '18px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(state.message, W / 2, y + 28);
-    ctx.restore();
-  }
-
-  function drawHelp() {
-    ctx.save();
-    ctx.fillStyle = 'rgba(20,35,48,0.72)';
-    roundRect(ctx, W - 350, 16, 310, 112, 10);
-    ctx.fill();
-    ctx.fillStyle = '#e8f2f8';
-    ctx.font = 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('Controls', W - 332, 40);
-    ctx.font = '14px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillStyle = '#cfe0ea';
-    const lines = [
-      'Mouse: aim  |  Drag up/down: weight',
-      'Click / Enter: deliver stone',
-      'Hold Space or hold click: sweep brush',
-      'A/D or arrows: curl direction  |  R: reset',
-    ];
-    for (let i = 0; i < lines.length; i += 1) ctx.fillText(lines[i], W - 332, 64 + i * 20);
-    ctx.restore();
-  }
-
-  function drawStonesRemaining(state) {
-    const baseY = H - 88;
-    function row(team, x) {
-      const left = stonesLeft(state, team);
-      ctx.fillStyle = '#d7e6ef';
-      ctx.font = '13px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText(`${teamName(team)} stones`, x, baseY);
-      for (let i = 0; i < RULES.stonesPerTeam; i += 1) {
-        ctx.beginPath();
-        ctx.arc(x + 10 + i * 24, baseY + 18, 8, 0, Math.PI * 2);
-        ctx.fillStyle = i < left ? teamColor(team) : 'rgba(255,255,255,0.15)';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
-    }
-    row(TEAM_RED, 48);
-    row(TEAM_YELLOW, 190);
-  }
-
-  function drawTitleOverlay(state) {
-    if (state.phase !== 'title') return;
-    ctx.save();
-    ctx.fillStyle = 'rgba(10, 22, 32, 0.28)';
-    ctx.fillRect(0, 0, W, H);
-    roundRect(ctx, W / 2 - 320, 220, 640, 260, 18);
-    ctx.fillStyle = 'rgba(15, 30, 42, 0.84)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(150, 225, 255, 0.35)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
     ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, stoneScreenRadius() + 5, 0, Math.PI * 2);
     ctx.stroke();
-
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#eef8fd';
-    ctx.font = 'bold 56px Georgia, "Times New Roman", serif';
-    ctx.fillText('Frostline Curling Club', W / 2, 300);
-    ctx.font = '22px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillStyle = '#b9dced';
-    ctx.fillText('A top-down curling game of draw, guard, and takeout.', W / 2, 342);
-    ctx.font = '18px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillStyle = '#d7e8f2';
-    ctx.fillText('Aim with the mouse. Set weight by dragging up/down.', W / 2, 390);
-    ctx.fillText('Click or press Enter to deliver. Hold Space or mouse to sweep.', W / 2, 418);
-    ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
-    ctx.fillStyle = '#f2cf63';
-    ctx.fillText('Click or press Enter to start', W / 2, 462);
     ctx.restore();
   }
+}
 
-  function drawEndOverlay(state) {
-    if (state.phase !== 'between_ends' && state.phase !== 'game_over') return;
-    ctx.save();
-    ctx.fillStyle = 'rgba(10, 22, 32, 0.25)';
-    ctx.fillRect(0, 0, W, H);
-    roundRect(ctx, W / 2 - 260, 250, 520, 220, 16);
-    ctx.fillStyle = 'rgba(15, 30, 42, 0.86)';
-    ctx.fill();
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#eef8fd';
-    ctx.font = 'bold 44px Georgia, "Times New Roman", serif';
-    if (state.phase === 'game_over') {
-      const r = state.scores[TEAM_RED];
-      const y = state.scores[TEAM_YELLOW];
-      const msg = r === y ? 'Draw Game' : `${r > y ? 'Red' : 'Yellow'} Wins!`;
-      ctx.fillText(msg, W / 2, 320);
-      ctx.font = '24px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.fillStyle = '#cfe3ef';
-      ctx.fillText(`Final score: Red ${r}  -  Yellow ${y}`, W / 2, 366);
-      ctx.fillStyle = '#f2cf63';
-      ctx.font = 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.fillText('Press R or Enter to play again', W / 2, 430);
-    } else {
-      const last = state.endScores[state.endScores.length - 1];
-      const msg = !last || !last.team ? 'Blank End' : `${teamName(last.team)} scores ${last.points}`;
-      ctx.fillText(`End ${state.end} Complete`, W / 2, 318);
-      ctx.font = '24px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.fillStyle = '#cfe3ef';
-      ctx.fillText(msg, W / 2, 362);
-      ctx.fillStyle = '#f2cf63';
-      ctx.font = 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif';
-      ctx.fillText('Press Space or Enter for next end', W / 2, 430);
-    }
-    ctx.restore();
+export function render(ctx, state) {
+  clear(ctx);
+  drawSheet(ctx);
+  drawAimGuide(ctx, state);
+
+  const stones = [...state.stones]
+    .filter((stone) => stone.active && !stone.removed)
+    .sort((a, b) => a.y - b.y);
+  for (const stone of stones) drawStone(ctx, stone);
+
+  const active = state.currentStone && state.currentStone.active && !state.currentStone.removed ? state.currentStone : null;
+  if (active) drawBroom(ctx, active);
+
+  drawHouseDistanceHint(ctx, state);
+  drawPowerMeter(ctx, state);
+  drawTurnBadge(ctx, state);
+  drawLegend(ctx, state);
+  drawMessage(ctx, state);
+  drawTitleOverlay(ctx, state);
+}
+
+export function syncHud(state) {
+  const red = document.getElementById('score-red');
+  const yellow = document.getElementById('score-yellow');
+  const end = document.getElementById('end-label');
+  const shot = document.getElementById('shot-label');
+  const hammerRed = document.getElementById('hammer-red');
+  const hammerYellow = document.getElementById('hammer-yellow');
+  const message = document.getElementById('message');
+  if (red) red.textContent = String(state.total[TEAM.red.id]);
+  if (yellow) yellow.textContent = String(state.total[TEAM.yellow.id]);
+  if (end) end.textContent = `END ${Math.min(state.end, CONFIG.totalEnds)} / ${CONFIG.totalEnds}`;
+  if (shot) shot.textContent = state.phase === PHASE.gameOver ? 'Final' : getShotLabel(state);
+  if (hammerRed) hammerRed.classList.toggle('active', state.hammer === TEAM.red.id);
+  if (hammerYellow) hammerYellow.classList.toggle('active', state.hammer === TEAM.yellow.id);
+  if (message) {
+    message.textContent = state.message;
+    message.classList.toggle('subtle', state.phase === PHASE.running && !state.sweeping);
   }
-
-  function render(state) {
-    clear();
-    drawSheet();
-    drawSweepTrail(state);
-    drawAimGuide(state);
-    drawStones(state);
-    drawBroom(state);
-    drawScoreboard(state);
-    drawPowerMeter(state);
-    drawStonesRemaining(state);
-    drawHelp();
-    drawMessage(state);
-    drawTitleOverlay(state);
-    drawEndOverlay(state);
-  }
-
-  return { render };
 }

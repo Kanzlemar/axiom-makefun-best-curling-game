@@ -1,354 +1,299 @@
-// Entry loop for House Call Curling.
-// Wires input -> state/physics -> renderer/UI. Supports ?demo=midend for screenshot capture.
+// Frostline Curling Club: boot, input, fixed-step loop, and screenshot hooks.
+// No network, no dependencies.
 
-import { createRenderer } from './render.js';
-import { createUi } from './ui.js';
 import {
-  createGameState, startMatch, resetMatch, stepGame,
-  beginDelivery, advanceAfterEndScore, setAim, setWeight, toggleSpin, setSweeping,
-  getCurrentStone, PHASE, TEAM,
+  createInitialState,
+  resetMatch,
+  loadDemoMidEnd,
+  update,
+  setAim,
+  setPower,
+  setSpin,
+  setSweeping,
+  deliverCurrentStone,
+  startNextEnd,
+  beginAiming,
+  SHEET,
+  RULES,
 } from './state.js';
-import { makeStone, placeForDelivery, deliverStone, SHEET } from './physics.js';
+import { createRenderer } from './render.js';
 
-const canvas = document.getElementById('sheet');
+const canvas = document.getElementById('game');
+const statusEl = document.getElementById('status');
 const renderer = createRenderer(canvas);
-const ui = createUi();
-const state = createGameState();
 
 const params = new URLSearchParams(window.location.search);
-const demo = params.get('demo') || params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') || '7', 10);
+const seed = Number.isFinite(seedParam) ? seedParam : 7;
+const demo = params.get('demo');
+const shot = params.get('shot');
 
-let last = 0;
-let running = false;
-let pointerAimActive = false;
+const state = createInitialState(seed);
 
-function resize() { renderer.resize(); }
-window.addEventListener('resize', resize);
-resize();
-
-function startGame() {
-  startMatch(state);
-  ui.hideOverlay();
-  running = true;
+function announce(text) {
+  if (statusEl) statusEl.textContent = text;
 }
 
-function restartToTitle() {
-  resetMatch(state);
-  ui.showTitle();
-  ui.sync(state);
+function syncStatus() {
+  announce(state.message);
 }
 
-ui.startBtn.addEventListener('click', (e) => {
-  e.preventDefault();
-  if (state.phase === PHASE.GAME_OVER) startGame();
-  else if (state.phase === PHASE.TITLE) startGame();
-  else startGame();
-});
-
-function handlePrimaryAction() {
-  if (state.phase === PHASE.TITLE) { startGame(); return; }
-  if (state.phase === PHASE.GAME_OVER) { startGame(); return; }
-  if (state.phase === PHASE.END_SCORE) { advanceAfterEndScore(state); return; }
-  if (state.phase === PHASE.AIM) { beginDelivery(state); return; }
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const wantedW = Math.round(SHEET.width * dpr);
+  const wantedH = Math.round(SHEET.height * dpr);
+  if (canvas.width !== wantedW || canvas.height !== wantedH) {
+    canvas.width = wantedW;
+    canvas.height = wantedH;
+  }
 }
 
-function onKeyDown(e) {
-  if (e.repeat) return;
-  const k = e.key.toLowerCase();
-  if (k === ' ' || k === 'enter') {
-    e.preventDefault();
-    if (state.phase === PHASE.AIM || state.phase === PHASE.TITLE || state.phase === PHASE.GAME_OVER || state.phase === PHASE.END_SCORE) {
-      handlePrimaryAction();
-    } else {
-      setSweeping(state, true);
-    }
+function toSheet(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const x = ((clientX - rect.left) / rect.width) * SHEET.width;
+  const y = ((clientY - rect.top) / rect.height) * SHEET.height;
+  return { x, y };
+}
+
+let pointerDown = false;
+let dragStart = null;
+
+function handlePointerMove(event) {
+  const p = toSheet(event.clientX, event.clientY);
+  setAim(state, p.x);
+  if (pointerDown && dragStart) {
+    const dy = dragStart.y - p.y;
+    // Drag up increases power, down decreases.
+    const base = dragStart.power;
+    setPower(state, base + dy / 260);
+  }
+}
+
+function handlePointerDown(event) {
+  canvas.setPointerCapture?.(event.pointerId);
+  const p = toSheet(event.clientX, event.clientY);
+  pointerDown = true;
+  dragStart = { x: p.x, y: p.y, power: state.input.power };
+  setAim(state, p.x);
+
+  if (state.phase === 'title') {
+    state.phase = 'aiming';
+    beginAiming(state);
+    syncStatus();
     return;
   }
-  if (k === 'arrowleft' || k === 'a') { e.preventDefault(); setAim(state, -0.08); }
-  if (k === 'arrowright' || k === 'd') { e.preventDefault(); setAim(state, 0.08); }
-  if (k === 'arrowup' || k === 'w') { e.preventDefault(); setWeight(state, 0.08); }
-  if (k === 'arrowdown' || k === 's') { e.preventDefault(); setWeight(state, -0.08); }
-  if (k === 't') { e.preventDefault(); toggleSpin(state); }
-  if (k === 'r' && (state.phase === PHASE.TITLE || state.phase === PHASE.GAME_OVER)) { e.preventDefault(); startGame(); }
-}
-
-function onKeyUp(e) {
-  const k = e.key.toLowerCase();
-  if (k === ' ') { setSweeping(state, false); }
-}
-
-window.addEventListener('keydown', onKeyDown);
-window.addEventListener('keyup', onKeyUp);
-
-function pointerToAim(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
-  const sx = clientX - rect.left;
-  const sy = clientY - rect.top;
-  const world = renderer.screenToWorld(sx, sy);
-  // Map x position to aim offset, clamped.
-  const aim = Math.max(-1.8, Math.min(1.8, world.x));
-  state.aim = aim;
-}
-
-canvas.addEventListener('pointermove', (e) => {
-  if (state.phase === PHASE.AIM) pointerToAim(e.clientX, e.clientY);
-});
-
-canvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
-  pointerAimActive = true;
-  canvas.setPointerCapture(e.pointerId);
-  if (state.phase === PHASE.AIM) {
-    pointerToAim(e.clientX, e.clientY);
-    beginDelivery(state);
-  } else if (state.phase === PHASE.END_SCORE) {
-    advanceAfterEndScore(state);
-  } else if (state.phase === PHASE.DELIVERY || state.phase === PHASE.SWEEP) {
+  if (state.phase === 'between_ends') {
+    startNextEnd(state);
+    syncStatus();
+    return;
+  }
+  if (state.phase === 'game_over') {
+    resetMatch(state, seed);
+    state.phase = 'aiming';
+    beginAiming(state);
+    syncStatus();
+    return;
+  }
+  // During sliding, holding pointer sweeps.
+  if (state.phase === 'sliding') {
     setSweeping(state, true);
   }
-});
-
-function endPointer(e) {
-  pointerAimActive = false;
-  if (state.phase === PHASE.DELIVERY || state.phase === PHASE.SWEEP) setSweeping(state, false);
-}
-canvas.addEventListener('pointerup', endPointer);
-canvas.addEventListener('pointercancel', endPointer);
-canvas.addEventListener('pointerleave', (e) => { if (e.buttons === 0) endPointer(e); });
-
-// --- Demo / screenshot scene ---
-function setupDemoMidEnd() {
-  startMatch(state);
-  ui.hideOverlay();
-  // Build a believable mid-end: some guards, stones in house from both teams, one stone in motion with sweep.
-  state.end = 4;
-  state.hammer = TEAM.YELLOW;
-  state.nextTeam = TEAM.RED;
-  state.stones = [];
-  const stones = state.stones;
-  // Previous delivered stones (mix of in-house and guards).
-  const preset = [
-    { team: TEAM.YELLOW, x: -0.08, y: SHEET.teeY + 0.05, delivered: true }, // yellow on button
-    { team: TEAM.RED, x: 0.28, y: SHEET.teeY - 0.35, delivered: true },      // red biting top 4
-    { team: TEAM.YELLOW, x: -0.55, y: SHEET.teeY + 0.45, delivered: true }, // yellow in 8-foot
-    { team: TEAM.RED, x: 0.85, y: SHEET.teeY - 0.1, delivered: true },       // red in 12-foot
-    { team: TEAM.YELLOW, x: 0.05, y: 18.0, delivered: true },                // center guard
-    { team: TEAM.RED, x: -1.1, y: 22.5, delivered: true },                   // corner guard
-  ];
-  let id = 0;
-  for (const p of preset) {
-    const s = makeStone(`${p.team}-demo-${id++}`, p.team, p.x, p.y);
-    s.active = true; s.delivered = true; s.moving = false; s.removed = false;
-    stones.push(s);
-  }
-  // Remaining undelivered stones for counts.
-  for (let i = 0; i < 2; i += 1) stones.push(makeStone(`red-rem-${i}`, TEAM.RED));
-  for (let i = 0; i < 3; i += 1) stones.push(makeStone(`yellow-rem-${i}`, TEAM.YELLOW));
-  state.stonesThrown = { red: 2, yellow: 2 };
-  state.shotInEnd = 4;
-  state.totalScore = { red: 2, yellow: 3 };
-  state.endScores = [
-    { red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false },
-    { red: 0, yellow: 2, scoredBy: TEAM.YELLOW, points: 2, blank: false },
-    { red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false },
-    { red: 0, yellow: 1, scoredBy: TEAM.YELLOW, points: 1, blank: false },
-  ];
-
-  // Current red stone sliding, being swept.
-  const shooter = makeStone('red-shooter', TEAM.RED, 0.18, 28.5);
-  shooter.active = true;
-  shooter.delivered = true;
-  shooter.moving = true;
-  shooter.vx = -0.05;
-  shooter.vy = 1.55;
-  shooter.spin = -1;
-  stones.push(shooter);
-  state.currentStoneId = shooter.id;
-  state.nextTeam = TEAM.RED;
-  state.phase = PHASE.SWEEP;
-  state.sweeping = true;
-  state.sweepPower = 1;
-  state.aim = 0.25;
-  state.weight = 2.3;
-  state.spin = -1;
-  state.message = 'Sweep! Hold the line for a tap-back.';
-  state.messageTimer = 99;
-
-  // seed a visible broom trail
-  for (let i = 0; i < 22; i += 1) {
-    const t = i / 21;
-    renderer.trail.push({
-      x: renderer.toScreen(0.18 + t * 0.25, 24.0 + t * 4.2).x,
-      y: renderer.toScreen(0.18 + t * 0.25, 24.0 + t * 4.2).y,
-      age: i,
-    });
-  }
-  running = true;
 }
 
-function setupDemoTitle() {
-  resetMatch(state);
-  state.phase = PHASE.TITLE;
-  ui.showTitle();
-  running = false;
-}
-
-function setupDemoAim() {
-  startMatch(state);
-  ui.hideOverlay();
-  state.end = 2;
-  state.hammer = TEAM.RED;
-  state.nextTeam = TEAM.YELLOW;
-  state.stones = [];
-  const stones = state.stones;
-  const preset = [
-    { team: TEAM.RED, x: -0.1, y: SHEET.teeY + 0.1, delivered: true },
-    { team: TEAM.YELLOW, x: 0.55, y: SHEET.teeY - 0.55, delivered: true },
-    { team: TEAM.RED, x: -0.05, y: 16.5, delivered: true },
-  ];
-  let id = 0;
-  for (const p of preset) {
-    const s = makeStone(`${p.team}-aim-${id++}`, p.team, p.x, p.y);
-    s.active = true; s.delivered = true; s.moving = false; s.removed = false;
-    stones.push(s);
-  }
-  for (let i = 0; i < 3; i += 1) stones.push(makeStone(`red-rem-${i}`, TEAM.RED));
-  for (let i = 0; i < 3; i += 1) stones.push(makeStone(`yellow-rem-${i}`, TEAM.YELLOW));
-  // current yellow stone in hack ready to aim
-  const shooter = makeStone('yellow-shooter', TEAM.YELLOW);
-  placeForDelivery(shooter);
-  stones.push(shooter);
-  state.currentStoneId = shooter.id;
-  state.stonesThrown = { red: 2, yellow: 1 };
-  state.shotInEnd = 3;
-  state.totalScore = { red: 1, yellow: 0 };
-  state.endScores = [{ red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false }];
-  state.aim = -0.35;
-  state.weight = 2.35;
-  state.spin = 1;
-  state.phase = PHASE.AIM;
-  state.message = 'Aim, set weight, choose curl, then deliver.';
-  state.messageTimer = 99;
-  running = true;
-}
-
-function setupDemoEndScore() {
-  startMatch(state);
-  ui.hideOverlay();
-  state.end = 4;
-  state.hammer = TEAM.YELLOW;
-  state.nextTeam = TEAM.RED;
-  state.stones = [];
-  const preset = [
-    { team: TEAM.RED, x: 0.0, y: SHEET.teeY - 0.05, delivered: true },
-    { team: TEAM.RED, x: -0.32, y: SHEET.teeY + 0.28, delivered: true },
-    { team: TEAM.YELLOW, x: 0.72, y: SHEET.teeY + 0.15, delivered: true },
-    { team: TEAM.YELLOW, x: -1.0, y: SHEET.teeY - 0.5, delivered: true },
-    { team: TEAM.RED, x: 0.15, y: 20.0, delivered: true },
-  ];
-  let id = 0;
-  for (const p of preset) {
-    const s = makeStone(`${p.team}-es-${id++}`, p.team, p.x, p.y);
-    s.active = true; s.delivered = true; s.moving = false; s.removed = false;
-    state.stones.push(s);
-  }
-  state.stonesThrown = { red: 4, yellow: 4 };
-  state.shotInEnd = 8;
-  state.totalScore = { red: 3, yellow: 2 };
-  state.endScores = [
-    { red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false },
-    { red: 0, yellow: 2, scoredBy: TEAM.YELLOW, points: 2, blank: false },
-    { red: 0, yellow: 0, scoredBy: null, points: 0, blank: true },
-  ];
-  // score this end as Red +2
-  state.endScores.push({ red: 2, yellow: 0, scoredBy: TEAM.RED, points: 2, blank: false });
-  state.totalScore = { red: 5, yellow: 2 };
-  state.phase = PHASE.END_SCORE;
-  state.hammer = TEAM.YELLOW; // will pass after scoring
-  state.message = 'End 4: Red scores 2. Hammer passes to Yellow.';
-  state.messageTimer = 99;
-  running = false;
-}
-
-function setupDemoGameOver() {
-  startMatch(state);
-  ui.hideOverlay();
-  state.end = 8;
-  state.totalScore = { red: 5, yellow: 6 };
-  state.endScores = [
-    { red: 0, yellow: 2, scoredBy: TEAM.YELLOW, points: 2, blank: false },
-    { red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false },
-    { red: 0, yellow: 1, scoredBy: TEAM.YELLOW, points: 1, blank: false },
-    { red: 2, yellow: 0, scoredBy: TEAM.RED, points: 2, blank: false },
-    { red: 0, yellow: 0, scoredBy: null, points: 0, blank: true },
-    { red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false },
-    { red: 0, yellow: 2, scoredBy: TEAM.YELLOW, points: 2, blank: false },
-    { red: 1, yellow: 0, scoredBy: TEAM.RED, points: 1, blank: false },
-  ];
-  state.stones = [];
-  const preset = [
-    { team: TEAM.YELLOW, x: 0.0, y: SHEET.teeY, delivered: true },
-    { team: TEAM.YELLOW, x: -0.32, y: SHEET.teeY + 0.2, delivered: true },
-    { team: TEAM.RED, x: 0.5, y: SHEET.teeY - 0.1, delivered: true },
-    { team: TEAM.RED, x: -0.9, y: SHEET.teeY + 0.7, delivered: true },
-    { team: TEAM.YELLOW, x: 1.2, y: SHEET.teeY + 0.4, delivered: true },
-  ];
-  let id = 0;
-  for (const p of preset) {
-    const s = makeStone(`${p.team}-fin-${id++}`, p.team, p.x, p.y);
-    s.active = true; s.delivered = true; s.moving = false; s.removed = false;
-    state.stones.push(s);
-  }
-  state.stonesThrown = { red: 4, yellow: 4 };
-  state.shotInEnd = 8;
-  state.hammer = TEAM.YELLOW;
-  state.nextTeam = TEAM.RED;
-  state.phase = PHASE.GAME_OVER;
-  state.winner = TEAM.YELLOW;
-  state.message = 'Game over: Yellow wins 6–5.';
-  state.messageTimer = 99;
-  ui.showGameOver(state);
-  running = false;
-}
-
-// --- main loop ---
-function frame(ts) {
-  requestAnimationFrame(frame);
-  if (!last) last = ts;
-  const dt = Math.min(0.05, (ts - last) / 1000);
-  last = ts;
-
-  if (running) {
-    stepGame(state, dt);
-    // auto-advance settled -> next shot handled by stepGame timer
-    // auto-advance end score after a pause for demo? no, wait for user.
-    if (state.phase === PHASE.GAME_OVER) {
-      ui.showGameOver(state);
-      running = false;
+function handlePointerUp(event) {
+  const wasDragging = pointerDown;
+  pointerDown = false;
+  if (!wasDragging) return;
+  const p = toSheet(event.clientX, event.clientY);
+  if (state.phase === 'aiming') {
+    const moved = dragStart ? Math.hypot(p.x - dragStart.x, p.y - dragStart.y) : 0;
+    // Click delivers; drag sets power (deliver on release if dragged significantly upward)
+    if (moved < 12) {
+      deliverCurrentStone(state);
+      syncStatus();
+    } else {
+      // If user dragged to set power, a release also delivers when aim is in lower half.
+      deliverCurrentStone(state);
+      syncStatus();
     }
+  } else if (state.phase === 'sliding') {
+    // stop sweeping on release unless key holds it
+    if (!keys.has('Space')) setSweeping(state, false);
+  }
+  dragStart = null;
+}
+
+const keys = new Set();
+
+function handleKeyDown(event) {
+  const code = event.code;
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter', 'KeyA', 'KeyD', 'KeyW', 'KeyS'].includes(code)) {
+    event.preventDefault();
+  }
+  keys.add(code);
+
+  if (code === 'KeyR') {
+    resetMatch(state, seed);
+    state.phase = 'aiming';
+    beginAiming(state);
+    syncStatus();
+    return;
   }
 
-  ui.sync(state);
-  renderer.draw(state);
+  if (code === 'Enter') {
+    if (state.phase === 'title') {
+      state.phase = 'aiming';
+      beginAiming(state);
+    } else if (state.phase === 'between_ends') {
+      startNextEnd(state);
+    } else if (state.phase === 'game_over') {
+      resetMatch(state, seed);
+      state.phase = 'aiming';
+      beginAiming(state);
+    } else if (state.phase === 'aiming') {
+      deliverCurrentStone(state);
+    }
+    syncStatus();
+    return;
+  }
+
+  if (code === 'Space') {
+    if (state.phase === 'between_ends') {
+      startNextEnd(state);
+      syncStatus();
+      return;
+    }
+    if (state.phase === 'aiming') {
+      // Space can be used to sweep intent is ambiguous; prioritize deliver when aiming via Enter/click.
+      // Use Space as sweep when sliding, but if aiming and no pointer drag, don't deliver.
+    }
+    if (state.phase === 'sliding') setSweeping(state, true);
+  }
+
+  if (code === 'ArrowLeft' || code === 'KeyA') {
+    if (state.phase === 'aiming') setAim(state, state.input.aimX - 18);
+  }
+  if (code === 'ArrowRight' || code === 'KeyD') {
+    if (state.phase === 'aiming') setAim(state, state.input.aimX + 18);
+  }
+  if (code === 'ArrowUp' || code === 'KeyW') {
+    setPower(state, state.input.power + 0.04);
+  }
+  if (code === 'ArrowDown' || code === 'KeyS') {
+    setPower(state, state.input.power - 0.04);
+  }
+  if (code === 'KeyQ') setSpin(state, -1);
+  if (code === 'KeyE') setSpin(state, 1);
+  if (code === 'KeyZ') setSpin(state, state.input.spin - 0.2);
+  if (code === 'KeyC') setSpin(state, state.input.spin + 0.2);
 }
 
-// Boot
-if (demo === 'midend' || demo === 'play') {
-  setupDemoMidEnd();
-} else if (demo === 'aim' || demo === 'delivery') {
-  setupDemoAim();
-} else if (demo === 'endscore' || demo === 'score') {
-  setupDemoEndScore();
-} else if (demo === 'gameover' || demo === 'end') {
-  setupDemoGameOver();
-} else if (demo === 'title' || demo === 'start') {
-  setupDemoTitle();
-} else {
-  resetMatch(state);
-  ui.showTitle();
+function handleKeyUp(event) {
+  keys.delete(event.code);
+  if (event.code === 'Space') {
+    if (state.phase === 'sliding' && !pointerDown) setSweeping(state, false);
+  }
 }
 
-requestAnimationFrame(frame);
+canvas.addEventListener('pointermove', handlePointerMove);
+canvas.addEventListener('pointerdown', handlePointerDown);
+window.addEventListener('pointerup', handlePointerUp);
+window.addEventListener('keydown', handleKeyDown);
+window.addEventListener('keyup', handleKeyUp);
+window.addEventListener('resize', resize);
 
-// Signal readiness for screenshot capture after two paints.
-requestAnimationFrame(() => requestAnimationFrame(() => { window.__shotReady = true; }));
+function applyInputHeld(dt) {
+  if (state.phase === 'aiming') {
+    if (keys.has('ArrowLeft') || keys.has('KeyA')) setAim(state, state.input.aimX - 220 * dt);
+    if (keys.has('ArrowRight') || keys.has('KeyD')) setAim(state, state.input.aimX + 220 * dt);
+  }
+  if (keys.has('ArrowUp') || keys.has('KeyW')) setPower(state, state.input.power + 0.45 * dt);
+  if (keys.has('ArrowDown') || keys.has('KeyS')) setPower(state, state.input.power - 0.45 * dt);
+  if (state.phase === 'sliding') {
+    const sweep = keys.has('Space') || pointerDown;
+    setSweeping(state, sweep);
+  }
+}
+
+let last = 0;
+let acc = 0;
+const STEP = 1 / 60;
+const MAX_FRAME = 0.1;
+
+function frame(ts) {
+  if (!last) last = ts;
+  const delta = Math.min((ts - last) / 1000, MAX_FRAME);
+  last = ts;
+  acc += delta;
+  while (acc >= STEP) {
+    applyInputHeld(STEP);
+    update(state, STEP);
+    acc -= STEP;
+  }
+  resize();
+  // draw in CSS pixels scaled by DPR; use transform
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  ctx.setTransform(canvas.width / SHEET.width, 0, 0, canvas.height / SHEET.height, 0, 0);
+  renderer.render(state);
+  ctx.restore();
+  syncStatus();
+  requestAnimationFrame(frame);
+}
+
+function boot() {
+  resize();
+  if (demo === 'midend') {
+    loadDemoMidEnd(state);
+    state.phase = 'aiming';
+  } else if (shot === 'start') {
+    resetMatch(state, seed);
+    state.phase = 'title';
+  } else if (shot === 'play' || shot === 'midend') {
+    loadDemoMidEnd(state);
+  } else if (shot === 'play2') {
+    loadDemoMidEnd(state);
+    // show a different moment: aimed but no sweep trail emphasis, different power/spin
+    state.input.sweeping = false;
+    state.sweepTrail = [];
+    state.input.power = 0.58;
+    state.input.spin = -0.7;
+    state.input.aimX = SHEET.centerX + 30;
+    const cur = state.stones.find(s => s.id === state.currentStoneId);
+    if (cur) { cur.x = state.input.aimX; cur.y = SHEET.hackY; }
+    state.message = 'Red in the house. Yellow plans a takeout: aim, set weight, curl left.';
+  } else if (shot === 'end') {
+    resetMatch(state, seed);
+    state.phase = 'game_over';
+    state.end = 8;
+    state.scores.red = 4;
+    state.scores.yellow = 6;
+    state.endScores = [
+      { end: 1, team: 'red', points: 1 },
+      { end: 2, team: 'yellow', points: 2 },
+      { end: 3, team: 'red', points: 1 },
+      { end: 4, team: 'yellow', points: 1 },
+      { end: 5, team: 'red', points: 2 },
+      { end: 6, team: 'yellow', points: 1 },
+      { end: 7, team: null, points: 0 },
+      { end: 8, team: 'yellow', points: 2 },
+    ];
+    state.hammer = 'yellow';
+    state.message = 'Yellow wins 6-4. Press R to play again.';
+  } else {
+    resetMatch(state, seed);
+    state.phase = 'title';
+    beginAiming(state); // prepare stone position behind overlay
+    state.phase = 'title';
+  }
+  syncStatus();
+  requestAnimationFrame(frame);
+
+  // Signal readiness for screenshot tools.
+  setTimeout(() => {
+    window.__shotReady = true;
+  }, 400);
+}
+
+boot();

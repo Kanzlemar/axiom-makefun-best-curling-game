@@ -1,224 +1,171 @@
-// Curling stone physics: 2D top-down simulation in sheet meters.
-// Origin (0,0)=hack end of sheet centerline; +y toward far house; +x to the right.
-export const SHEET = {
-  // Single-house sheet model (meters). Stones travel from hack (y=0) toward the house.
-  width: 4.75,
-  height: 45.72,
-  hackY: 0,
-  hogY: 6.401,        // hog line: a delivered stone must fully cross this to remain in play
-  teeY: 38.405,       // tee line / center of house
-  backY: 40.234,      // back line (1.829m past tee)
-  farEndY: 42.062,    // back board edge of play area
-  houseR: { twelve: 1.829, eight: 1.219, four: 0.610, button: 0.152 },
-  centerX: 0,
-};
+// Curling stone physics: 2D top-down slide, curl, friction, sweeping, and circle collisions.
+// Units are logical pixels on a 1280x720 sheet; the simulation is deterministic given dt/inputs.
 
-export const STONE = {
-  radius: 0.145,
-  mass: 19.96,
-  restitution: 0.92, // stone-stone liveliness
-};
+export const STONE_R = 18;
+export const STONE_MASS = 1;
+export const REST_SPEED = 1.6;
+export const STOP_SPEED = 0.18;
+export const SPIN_DECAY = 0.985;
+export const CURL_STRENGTH = 18; // lateral accel per unit speed*spin, tuned for visible curl
+export const BASE_FRICTION = 0.9925; // velocity retained per 60hz frame-equivalent
+export const SWEEP_FRICTION = 0.9965; // less friction while sweeping
+export const SWEEP_CURL_DAMP = 0.55; // sweeping straightens the path slightly
+export const MAX_SPEED = 520;
 
-export const ICE = {
-  // Base linear speed decay (m/s^2) and curl model tuned for playable realism.
-  friction: 0.0165,          // base deceleration
-  curlBase: 0.0018,          // lateral accel scale
-  curlLate: 0.0032,          // extra curl when slow
-  minSpeed: 0.015,           // below this stone stops
-  spinFriction: 0.12,        // spin decay
-  sweepFrictionDrop: 0.0038, // less decel while sweeping
-  sweepCurlDrop: 0.45,       // curl multiplier while sweeping (1-drop)
-  maxDt: 1 / 30,
-};
+export function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
 
-export function makeStone(id, team, x = 0, y = 0) {
+export function len(x, y) {
+  return Math.hypot(x, y);
+}
+
+export function createStone(id, team, x, y) {
   return {
-    id, team,
-    x, y,
-    vx: 0, vy: 0,
-    spin: 0,          // +1 in-turn (curls right as it travels +y?), -1 out-turn; magnitude carries rotation
-    active: false,    // in play on sheet
-    moving: false,
+    id,
+    team, // 'red' | 'yellow'
+    x,
+    y,
+    vx: 0,
+    vy: 0,
+    spin: 0, // -1..1 (negative curls left relative to travel, positive right)
+    active: false, // in play on sheet
     delivered: false,
-    removed: false,   // removed from play (out of bounds / rule)
+    stopped: false,
+    sweeping: false,
   };
 }
 
-export function resetStone(stone, x = 0, y = 0) {
-  stone.x = x; stone.y = y; stone.vx = 0; stone.vy = 0; stone.spin = 0;
-  stone.active = false; stone.moving = false; stone.delivered = false; stone.removed = false;
+export function isMoving(stone) {
+  return stone.active && !stone.stopped && len(stone.vx, stone.vy) > STOP_SPEED;
 }
 
-export function placeForDelivery(stone) {
-  resetStone(stone, SHEET.centerX, SHEET.hackY + 1.2);
+export function speedOf(stone) {
+  return len(stone.vx, stone.vy);
+}
+
+export function deliverStone(stone, speed, aimAngle, spin) {
   stone.active = true;
-  stone.moving = false;
-  stone.delivered = false;
-}
-
-export function deliverStone(stone, { speed, aimX, spin }) {
-  // aimX is the lateral target offset at the tee line (meters). Converted to launch angle.
-  const clampedSpeed = Math.max(0.8, Math.min(3.2, speed));
-  const angle = Math.atan2(aimX, SHEET.teeY - stone.y);
-  stone.vx = Math.sin(angle) * clampedSpeed;
-  stone.vy = Math.cos(angle) * clampedSpeed;
-  stone.spin = spin < 0 ? -1 : 1;
-  stone.moving = true;
   stone.delivered = true;
-  stone.active = true;
+  stone.stopped = false;
+  stone.sweeping = false;
+  const s = clamp(speed, 0, MAX_SPEED);
+  stone.vx = Math.cos(aimAngle) * s;
+  stone.vy = Math.sin(aimAngle) * s;
+  stone.spin = clamp(spin, -1, 1);
 }
 
-export function isInHouse(stone) {
-  const dx = stone.x - SHEET.centerX;
-  const dy = stone.y - SHEET.teeY;
-  return Math.hypot(dx, dy) <= SHEET.houseR.twelve + STONE.radius;
-}
-
-export function distanceToButton(stone) {
-  return Math.hypot(stone.x - SHEET.centerX, stone.y - SHEET.teeY);
-}
-
-export function isOutOfPlay(stone) {
-  if (!stone.active || stone.removed) return true;
-  const half = SHEET.width / 2 - STONE.radius;
-  if (stone.x < -half || stone.x > half) return true;
-  if (stone.y > SHEET.backY + STONE.radius) return true; // fully past back line
-  if (stone.y < -2.0) return true; // behind hack area
-  return false;
-}
-
-export function isInFreeGuardZone(stone) {
-  // Between hog line and tee line, excluding stones touching the house.
-  if (!stone.active || stone.removed) return false;
-  const inZoneY = stone.y >= SHEET.hogY && stone.y <= SHEET.teeY;
-  if (!inZoneY) return false;
-  return distanceToButton(stone) > SHEET.houseR.twelve + STONE.radius;
-}
-
-function applyFrictionAndCurl(stone, dt, sweeping) {
-  const speed = Math.hypot(stone.vx, stone.vy);
-  if (speed < ICE.minSpeed) {
-    stone.vx = 0; stone.vy = 0; stone.moving = false; stone.spin *= 0.5;
+export function stepStone(stone, dt, sweeping) {
+  if (!stone.active || stone.stopped) return;
+  const speed = speedOf(stone);
+  if (speed <= STOP_SPEED) {
+    stone.vx = 0;
+    stone.vy = 0;
+    stone.stopped = true;
+    stone.sweeping = false;
     return;
   }
-  const dirX = stone.vx / speed;
-  const dirY = stone.vy / speed;
 
-  // Sweep effect: less friction, less curl, slightly preserves speed.
-  const friction = ICE.friction - (sweeping ? ICE.sweepFrictionDrop : 0);
-  const curlMul = sweeping ? (1 - ICE.sweepCurlDrop) : 1;
-  // Late curl: stones curl more as they slow.
-  const slowFactor = Math.max(0, 1 - speed / 2.4);
-  const curlAcc = (ICE.curlBase + ICE.curlLate * slowFactor) * curlMul * Math.sign(stone.spin || 1);
+  // Friction: exponential decay scaled to dt (base tuned at 60fps).
+  const friction = sweeping ? SWEEP_FRICTION : BASE_FRICTION;
+  const decay = Math.pow(friction, dt * 60);
+  let vx = stone.vx * decay;
+  let vy = stone.vy * decay;
 
-  // Lateral (curl) perpendicular to velocity. For travel mostly +y, +spin curls toward +x.
-  const latX = -dirY * curlAcc;
-  const latY = dirX * curlAcc;
+  // Curl: lateral acceleration perpendicular to velocity, proportional to speed and spin.
+  // Sweeping dampens curl (holds line / "melts" ice) while preserving distance.
+  const v = Math.max(speed, 1);
+  const curlScale = sweeping ? SWEEP_CURL_DAMP : 1;
+  const curl = (CURL_STRENGTH * stone.spin * curlScale * (v / MAX_SPEED)) * dt;
+  // Perp vector (-vy, vx) normalized gives left-hand lateral; spin sign sets direction.
+  vx += (-vy / v) * curl;
+  vy += (vx / v) * curl;
 
-  const newSpeed = Math.max(0, speed - friction * dt);
-  stone.vx = dirX * newSpeed + latX * dt;
-  stone.vy = dirY * newSpeed + latY * dt;
-  stone.spin *= Math.max(0, 1 - ICE.spinFriction * dt);
+  stone.vx = vx;
+  stone.vy = vy;
+  stone.spin *= Math.pow(SPIN_DECAY, dt * 60);
+  stone.x += stone.vx * dt;
+  stone.y += stone.vy * dt;
+  stone.sweeping = !!sweeping;
 
-  if (Math.hypot(stone.vx, stone.vy) < ICE.minSpeed) {
-    stone.vx = 0; stone.vy = 0; stone.moving = false;
+  if (speedOf(stone) <= STOP_SPEED) {
+    stone.vx = 0;
+    stone.vy = 0;
+    stone.stopped = true;
+    stone.sweeping = false;
   }
 }
 
-function resolveCollision(a, b) {
+export function stonesColliding(a, b) {
+  if (!a.active || !b.active) return false;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const rr = STONE_R * 2;
+  return dx * dx + dy * dy <= rr * rr;
+}
+
+export function resolveCollision(a, b) {
+  if (!stonesColliding(a, b)) return false;
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   let dist = Math.hypot(dx, dy);
-  const minDist = STONE.radius * 2;
-  if (dist === 0) { dist = 0.0001; }
-  if (dist >= minDist) return false;
-
+  if (dist === 0) {
+    dist = 0.01;
+  }
   const nx = dx / dist;
   const ny = dy / dist;
-  const overlap = minDist - dist;
-  // Separate proportionally (equal mass).
-  a.x -= nx * overlap / 2;
-  a.y -= ny * overlap / 2;
-  b.x += nx * overlap / 2;
-  b.y += ny * overlap / 2;
+  const overlap = STONE_R * 2 - dist;
+  if (overlap > 0) {
+    const sep = overlap / 2 + 0.01;
+    a.x -= nx * sep;
+    a.y -= ny * sep;
+    b.x += nx * sep;
+    b.y += ny * sep;
+  }
 
-  // Relative velocity along normal.
-  const rvx = b.vx - a.vx;
-  const rvy = b.vy - a.vy;
+  // Relative velocity along normal (1D elastic for equal masses).
+  const rvx = a.vx - b.vx;
+  const rvy = a.vy - b.vy;
   const velAlongNormal = rvx * nx + rvy * ny;
-  if (velAlongNormal > 0) return true; // separating
-
-  const impulse = -(1 + STONE.restitution) * velAlongNormal / 2; // equal mass
-  a.vx -= impulse * nx;
-  a.vy -= impulse * ny;
-  b.vx += impulse * nx;
-  b.vy += impulse * ny;
-
-  // Small tangential transfer from spin to add realism.
-  const tx = -ny;
-  const ty = nx;
-  const spinEffect = ((a.spin || 0) - (b.spin || 0)) * 0.002;
-  a.vx -= tx * spinEffect;
-  a.vy -= ty * spinEffect;
-  b.vx += tx * spinEffect;
-  b.vy += ty * spinEffect;
-
-  a.moving = Math.hypot(a.vx, a.vy) >= ICE.minSpeed;
-  b.moving = Math.hypot(b.vx, b.vy) >= ICE.minSpeed;
-  a.active = true; b.active = true; a.delivered = true; b.delivered = true;
+  if (velAlongNormal <= 0) {
+    // Transfer momentum / impulse.
+    const restitution = 0.92;
+    const impulse = -(1 + restitution) * velAlongNormal / 2;
+    const ix = impulse * nx;
+    const iy = impulse * ny;
+    a.vx += ix;
+    a.vy += iy;
+    b.vx -= ix;
+    b.vy -= iy;
+    a.stopped = false;
+    b.stopped = false;
+    a.delivered = true;
+    b.delivered = true;
+  }
   return true;
 }
 
-export function stepStones(stones, dt, sweepingStoneId = null) {
-  const steps = Math.max(1, Math.ceil(dt / ICE.maxDt));
-  const h = dt / steps;
-  let anyMoving = false;
-  for (let s = 0; s < steps; s += 1) {
-    // Integrate motion.
-    for (const stone of stones) {
-      if (!stone.active || stone.removed || !stone.moving) continue;
-      stone.x += stone.vx * h;
-      stone.y += stone.vy * h;
-      applyFrictionAndCurl(stone, h, sweepingStoneId === stone.id);
-    }
-    // Collisions (a few passes for stability).
-    for (let pass = 0; pass < 2; pass += 1) {
-      for (let i = 0; i < stones.length; i += 1) {
-        const a = stones[i];
-        if (!a.active || a.removed) continue;
-        for (let j = i + 1; j < stones.length; j += 1) {
-          const b = stones[j];
-          if (!b.active || b.removed) continue;
-          resolveCollision(a, b);
-        }
-      }
-    }
-    // Bounds / hog-line removal.
-    for (const stone of stones) {
-      if (!stone.active || stone.removed) continue;
-      if (isOutOfPlay(stone)) {
-        stone.removed = true;
-        stone.active = false;
-        stone.moving = false;
-        stone.vx = 0; stone.vy = 0;
-        continue;
-      }
-      // Hog line rule: a delivered stone that comes to rest before fully crossing hog is removed.
-      if (stone.delivered && !stone.moving && stone.y < SHEET.hogY + STONE.radius) {
-        stone.removed = true;
-        stone.active = false;
-      }
+export function resolveAllCollisions(stones) {
+  let hit = false;
+  for (let i = 0; i < stones.length; i += 1) {
+    const a = stones[i];
+    if (!a.active) continue;
+    for (let j = i + 1; j < stones.length; j += 1) {
+      const b = stones[j];
+      if (!b.active) continue;
+      if (resolveCollision(a, b)) hit = true;
     }
   }
-  for (const stone of stones) {
-    if (stone.active && !stone.removed && stone.moving) { anyMoving = true; break; }
-  }
-  return anyMoving;
+  return hit;
 }
 
-export function allSettled(stones) {
-  for (const stone of stones) {
-    if (stone.active && !stone.removed && stone.moving) return false;
+export function anyMoving(stones) {
+  for (let i = 0; i < stones.length; i += 1) {
+    if (isMoving(stones[i])) return true;
   }
-  return true;
+  return false;
+}
+
+export function distanceTo(x1, y1, x2, y2) {
+  return Math.hypot(x2 - x1, y2 - y1);
 }

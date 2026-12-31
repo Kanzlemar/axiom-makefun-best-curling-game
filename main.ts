@@ -1,6 +1,9 @@
-// House Call Curling entrypoint (Node 22, standard library only).
-// Copies the static game/ and screenshots/ into the output directory, then builds dossier.json
-// with make.fun's vendored builder. The game runs offline in a desktop browser from game/index.html.
+// Frostline Curling Club entry (Node 22, standard library only): packages the static browser game
+// in game/ and the screenshots in screenshots/ into /output, then writes /output/dossier.json.
+// The game runs offline from game/index.html (ES modules, no network requests).
+//
+// Serve locally: `node serve.ts` then open http://localhost:8080.
+// Local dossier check: `mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts`
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
@@ -17,7 +20,10 @@ cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
 
-// Scorer caps (reference/gate.json): text budget + screenshot/file limits.
+// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
+// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
+// files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
+// screenshots/ and dossier.json).
 const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -25,11 +31,15 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
-
 try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+  writeFileSync(
+    join(out, 'dossier.json'),
+    buildDossier(out, caps),
+  );
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
+  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
+  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
 }

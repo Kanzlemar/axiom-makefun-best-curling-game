@@ -1,357 +1,355 @@
-// Match state and curling rules. This module owns "what the game is" (teams, ends, hammer,
-// turn order, scoring, phases) and delegates "how stones move" to physics.js. It mutates a
-// single state object in place so there are no per-frame allocations.
+// Full curling match state: teams, ends, hammer, scoring, free-guard-zone enforcement, and shot flow.
+// Depends on physics for stone creation and rule checks only; no DOM.
 
-import { DELIVERY, MATCH, PHASE, RINK, STONE, SWEEP } from './config.js';
-import { allStopped, createStone, distanceToButton, isInHouse, stepStones, wouldStop } from './physics.js';
+import {
+  SHEET, STONE, makeStone, placeForDelivery, deliverStone,
+  isInHouse, distanceToButton, isInFreeGuardZone, stepStones, allSettled,
+} from './physics.js';
 
-export { PHASE };
+export const PHASE = {
+  TITLE: 'title',
+  AIM: 'aim',          // player setting aim/spin/weight
+  DELIVERY: 'delivery',// stone sliding after release
+  SWEEP: 'sweep',      // active sweeping while stone moves
+  SETTLED: 'settled',  // shot done, brief pause / message
+  END_SCORE: 'endScore',
+  GAME_OVER: 'gameOver',
+};
 
-export function createInitialState() {
+export const TEAM = {
+  RED: 'red',
+  YELLOW: 'yellow',
+};
+
+export const TEAM_INFO = {
+  red: { name: 'Red', short: 'R', color: '#d9534f' },
+  yellow: { name: 'Yellow', short: 'Y', color: '#f2c94c' },
+};
+
+export const SHOTS_PER_TEAM = 4; // 4 stones per team per end (fast, readable; scales to 8 easily)
+export const ENDS_PER_GAME = 8;
+
+export function otherTeam(team) {
+  return team === TEAM.RED ? TEAM.YELLOW : TEAM.RED;
+}
+
+function makeEndScore() {
+  return { red: 0, yellow: 0, scoredBy: null, points: 0, blank: true };
+}
+
+export function createGameState() {
   return {
-    phase: PHASE.AIM,
+    phase: PHASE.TITLE,
     end: 1,
-    // Hammer = team that throws the last stone of the end. Team 0 starts with hammer by default.
-    hammer: 0,
-    // Whose turn it is to deliver.
-    turn: 0,
-    // Stones delivered this end per team.
-    thrown: [0, 0],
-    stones: [],
-    // Current delivery settings.
-    aim: -Math.PI / 2,
-    power: (DELIVERY.minPower + DELIVERY.maxPower) / 2,
-    powerDir: 1,
-    spin: 1, // +1 curls one way, -1 the other (in-turn/out-turn)
-    sweeping: false,
-    sweepBudget: SWEEP.budget,
-    // Current running stone id (the one just delivered).
-    runningId: -1,
-    // Scoreboard: per-end points (null until scored) and totals.
-    endScores: Array.from({ length: MATCH.ends }, () => [null, null]),
-    totals: [0, 0],
-    // Last end's scoring summary for display.
-    lastScore: null, // { team, points, note }
-    shot: 0, // total shots delivered in match
+    endsTotal: ENDS_PER_GAME,
+    hammer: TEAM.RED,       // team with last-stone advantage this end
+    nextTeam: TEAM.YELLOW,  // team throwing next (without hammer throws first)
+    shotInEnd: 0,           // 0-based count of shots taken in current end (total)
+    stonesThrown: { red: 0, yellow: 0 },
+    stones: [],             // all 8 stones for the end
+    currentStoneId: null,
+    totalScore: { red: 0, yellow: 0 },
+    endScores: [],          // per-end records
     message: '',
-    winner: null, // 0,1,'tie',null
+    messageTimer: 0,
+    // delivery controls
+    aim: 0,                 // lateral aim offset in meters at tee line
+    weight: 2.0,            // delivery speed m/s
+    spin: 1,                // 1 in-turn, -1 out-turn
+    sweeping: false,
+    sweepPower: 0,           // 0..1 visual/logic
+    // free guard zone tracking for current shot
+    preShotGuardIds: [],
+    pendingViolation: null,
+    // meta
+    winner: null,
   };
 }
 
-function stonesInEndTotal() {
-  return MATCH.stonesPerTeam * 2;
+function stonesForTeam(state, team) {
+  return state.stones.filter((s) => s.team === team);
 }
 
-function nextTeam(state) {
-  // The team without hammer throws first in an end. Turn alternates, but we must respect
-  // how many stones each team has left. Hammer team throws the last stone overall.
-  const other = state.turn === 0 ? 1 : 0;
-  const remainingThis = MATCH.stonesPerTeam - state.thrown[state.turn];
-  const remainingOther = MATCH.stonesPerTeam - state.thrown[other];
-  if (remainingOther > 0 && remainingThis > 0) return other;
-  if (remainingOther > 0) return other;
-  if (remainingThis > 0) return state.turn;
-  return other;
+export function stonesRemaining(state, team) {
+  return SHOTS_PER_TEAM - state.stonesThrown[team];
 }
 
-function teamWithoutHammer(state) {
-  return state.hammer === 0 ? 1 : 0;
+export function currentTeam(state) {
+  return state.nextTeam;
 }
 
-export function resetEnd(state) {
-  state.stones.length = 0;
-  state.thrown[0] = 0;
-  state.thrown[1] = 0;
-  state.turn = teamWithoutHammer(state);
-  state.aim = -Math.PI / 2;
-  state.power = (DELIVERY.minPower + DELIVERY.maxPower) / 2;
-  state.powerDir = 1;
-  state.spin = state.turn === 0 ? 1 : -1;
-  state.sweeping = false;
-  state.sweepBudget = SWEEP.budget;
-  state.runningId = -1;
-  state.lastScore = null;
-  state.phase = PHASE.AIM;
-  state.message = `End ${state.end}: ${MATCH.teams[state.turn].name} to throw (no hammer)`;
+function buildStonesForEnd() {
+  const stones = [];
+  for (let i = 0; i < SHOTS_PER_TEAM; i += 1) {
+    stones.push(makeStone(`red-${i}`, TEAM.RED));
+    stones.push(makeStone(`yellow-${i}`, TEAM.YELLOW));
+  }
+  return stones;
 }
 
 export function resetMatch(state) {
-  const fresh = createInitialState();
-  Object.assign(state, fresh);
-  // deep arrays were replaced; ensure endScores are fresh
-  state.endScores = Array.from({ length: MATCH.ends }, () => [null, null]);
-  state.totals = [0, 0];
-  state.stones = [];
-  state.thrown = [0, 0];
-  resetEnd(state);
-  state.message = `End 1: ${MATCH.teams[state.turn].name} throws first. ${MATCH.teams[state.hammer].name} has hammer.`;
+  state.phase = PHASE.TITLE;
+  state.end = 1;
+  state.endsTotal = ENDS_PER_GAME;
+  state.hammer = TEAM.RED;
+  state.nextTeam = TEAM.YELLOW; // hammer throws last
+  state.shotInEnd = 0;
+  state.stonesThrown = { red: 0, yellow: 0 };
+  state.stones = buildStonesForEnd();
+  state.currentStoneId = null;
+  state.totalScore = { red: 0, yellow: 0 };
+  state.endScores = [];
+  state.message = 'Red vs Yellow. 8 ends. Red has hammer.';
+  state.messageTimer = 2.5;
+  state.aim = 0;
+  state.weight = 2.0;
+  state.spin = 1;
+  state.sweeping = false;
+  state.sweepPower = 0;
+  state.preShotGuardIds = [];
+  state.pendingViolation = null;
+  state.winner = null;
+}
+
+export function startMatch(state) {
+  resetMatch(state);
+  beginEnd(state);
+}
+
+function beginEnd(state) {
+  state.shotInEnd = 0;
+  state.stonesThrown = { red: 0, yellow: 0 };
+  state.stones = buildStonesForEnd();
+  state.currentStoneId = null;
+  state.pendingViolation = null;
+  state.preShotGuardIds = [];
+  // Team without hammer throws first.
+  state.nextTeam = otherTeam(state.hammer);
+  state.phase = PHASE.AIM;
+  prepareNextShot(state);
+}
+
+function nextUndeliveredStone(state, team) {
+  return state.stones.find((s) => s.team === team && !s.delivered);
+}
+
+function prepareNextShot(state) {
+  const stone = nextUndeliveredStone(state, state.nextTeam);
+  if (!stone) {
+    finishEnd(state);
+    return;
+  }
+  placeForDelivery(stone);
+  state.currentStoneId = stone.id;
+  state.sweeping = false;
+  state.sweepPower = 0;
+  state.pendingViolation = null;
+  // Snapshot guard-zone stones for free-guard-zone rule (before this team's shot).
+  state.preShotGuardIds = state.stones
+    .filter((s) => s.active && !s.removed && s.id !== stone.id && isInFreeGuardZone(s))
+    .map((s) => ({ id: s.id, team: s.team, x: s.x, y: s.y }));
+  state.phase = PHASE.AIM;
+  const hand = state.hammer === state.nextTeam ? 'hammer' : 'no hammer';
+  state.message = `End ${state.end}/${state.endsTotal} · ${TEAM_INFO[state.nextTeam].name} to throw (${hand})`;
+  state.messageTimer = 1.6;
+}
+
+export function getCurrentStone(state) {
+  return state.stones.find((s) => s.id === state.currentStoneId) || null;
+}
+
+export function canSweep(state) {
+  // Sweeping allowed while delivered stone is moving and before far hog line? (simplified: allowed while moving).
+  const stone = getCurrentStone(state);
+  return !!stone && stone.active && stone.moving && (state.phase === PHASE.DELIVERY || state.phase === PHASE.SWEEP);
+}
+
+export function setAim(state, delta) {
+  if (state.phase !== PHASE.AIM) return;
+  state.aim = Math.max(-1.8, Math.min(1.8, state.aim + delta));
+}
+
+export function setWeight(state, delta) {
+  if (state.phase !== PHASE.AIM) return;
+  state.weight = Math.max(1.2, Math.min(3.2, state.weight + delta));
+}
+
+export function toggleSpin(state) {
+  if (state.phase !== PHASE.AIM) return;
+  state.spin = state.spin === 1 ? -1 : 1;
 }
 
 export function beginDelivery(state) {
   if (state.phase !== PHASE.AIM) return false;
-  state.phase = PHASE.POWER;
-  state.message = `${MATCH.teams[state.turn].name}: set weight`;
+  const stone = getCurrentStone(state);
+  if (!stone) return false;
+  deliverStone(stone, { speed: state.weight, aimX: state.aim, spin: state.spin });
+  state.phase = PHASE.DELIVERY;
+  state.message = state.spin === 1 ? 'In-turn' : 'Out-turn';
+  state.messageTimer = 0.6;
   return true;
 }
 
-export function lockPower(state) {
-  if (state.phase !== PHASE.POWER) return false;
-  // Create the stone at the hack and launch it.
-  const stone = createStone(state.stones.length, state.turn, RINK.startX, RINK.startY);
-  const speed = state.power;
-  stone.vx = Math.cos(state.aim) * speed;
-  stone.vy = Math.sin(state.aim) * speed;
-  stone.spin = state.spin;
-  stone.released = true;
-  state.stones.push(stone);
-  state.thrown[state.turn] += 1;
-  state.shot += 1;
-  state.runningId = stone.id;
-  state.sweeping = false;
-  state.sweepBudget = SWEEP.budget;
-  state.phase = PHASE.SWEEP;
-  state.message = `${MATCH.teams[state.turn].name} delivered - sweep!`;
-  return true;
-}
+function enforceFreeGuardZone(state) {
+  // Free Guard Zone rule (standard spirit, simplified for 8-stone ends):
+  // During the first 4 delivered stones of an end (the two leads per team), an opponent's
+  // stone resting in the free guard zone may not be removed from play by the delivered stone.
+  // If it is, the delivered stone is taken out and all displaced opponent guards are restored.
+  // Own stones may be moved freely.
+  const totalThrownBefore = state.shotInEnd; // shots already completed before this one
+  const guardProtected = totalThrownBefore < 4;
+  if (!guardProtected) return;
 
-export function setSweeping(state, on) {
-  if (state.phase !== PHASE.SWEEP) {
-    state.sweeping = false;
-    return;
+  const shooter = getCurrentStone(state);
+  if (!shooter) return;
+
+  let violated = false;
+  for (const before of state.preShotGuardIds) {
+    if (before.team === shooter.team) continue; // own stones can be moved
+    const stone = state.stones.find((s) => s.id === before.id);
+    if (!stone) continue;
+    const removedFromPlay = stone.removed || !stone.active;
+    if (removedFromPlay) {
+      // Restore opponent guard to its pre-shot position.
+      stone.x = before.x;
+      stone.y = before.y;
+      stone.vx = 0; stone.vy = 0; stone.moving = false;
+      stone.active = true; stone.removed = false;
+      violated = true;
+    }
   }
-  state.sweeping = on && state.sweepBudget > 0;
-}
-
-export function toggleSpin(state) {
-  if (state.phase === PHASE.AIM) state.spin = state.spin === 1 ? -1 : 1;
-}
-
-export function adjustAim(state, dir) {
-  if (state.phase !== PHASE.AIM) return;
-  state.aim += dir * DELIVERY.aimStep;
-  if (state.aim < DELIVERY.minAim) state.aim = DELIVERY.minAim;
-  if (state.aim > DELIVERY.maxAim) state.aim = DELIVERY.maxAim;
-}
-
-export function nudgePower(state, dir) {
-  if (state.phase !== PHASE.AIM) return;
-  state.power += dir * DELIVERY.powerStep;
-  if (state.power < DELIVERY.minPower) state.power = DELIVERY.minPower;
-  if (state.power > DELIVERY.maxPower) state.power = DELIVERY.maxPower;
-}
-
-/** Advance the power meter oscillation while in POWER phase. */
-export function tickPowerMeter(state, dt) {
-  if (state.phase !== PHASE.POWER) return;
-  const range = DELIVERY.maxPower - DELIVERY.minPower;
-  const speed = (range * 2) / DELIVERY.meterPeriod; // full up+down per period
-  state.power += state.powerDir * speed * dt;
-  if (state.power >= DELIVERY.maxPower) {
-    state.power = DELIVERY.maxPower;
-    state.powerDir = -1;
-  } else if (state.power <= DELIVERY.minPower) {
-    state.power = DELIVERY.minPower;
-    state.powerDir = 1;
+  if (violated) {
+    shooter.active = false;
+    shooter.removed = true;
+    shooter.moving = false;
+    shooter.vx = 0; shooter.vy = 0;
+    state.pendingViolation = 'Free guard zone: opponent guard restored, shooter removed.';
+    state.message = state.pendingViolation;
+    state.messageTimer = 2.2;
   }
 }
 
-/** Score the current end. Returns {team, points}. team null means blank end. */
-export function scoreEnd(state) {
-  // Only stones in the house (and in play) count. Closest stone's team scores 1 point for
-  // each of its stones closer to the button than the opponent's closest.
-  const inHouse = [];
-  for (const s of state.stones) {
-    if (!s.inPlay) continue;
-    const d = distanceToButton(s);
-    s.distanceToButton = d;
-    if (isInHouse(s)) inHouse.push({ team: s.team, d });
-  }
-  inHouse.sort((a, b) => a.d - b.d);
+function scoreEnd(state) {
+  // Closest stone(s) to button score. Only stones in house count.
+  const inHouse = state.stones.filter((s) => s.active && !s.removed && isInHouse(s));
+  const result = makeEndScore();
   if (inHouse.length === 0) {
-    return { team: null, points: 0, note: 'Blank end - hammer stays' };
+    state.endScores.push(result);
+    return result;
   }
-  const winner = inHouse[0].team;
+  // Sort by distance.
+  inHouse.sort((a, b) => distanceToButton(a) - distanceToButton(b));
+  const winnerTeam = inHouse[0].team;
   let points = 0;
-  for (const s of inHouse) {
-    if (s.team === winner) points += 1;
-    else break; // stop at first opponent stone
+  for (const stone of inHouse) {
+    if (stone.team === winnerTeam) points += 1;
+    else break;
   }
-  // Also count stones of winner that are closer than opponent's closest (handles interleaving after first opp)
-  // Standard rule: count all winner stones closer than the nearest opponent stone.
-  const oppClosest = inHouse.find((s) => s.team !== winner);
-  if (oppClosest) {
-    points = inHouse.filter((s) => s.team === winner && s.d < oppClosest.d).length;
-  } else {
-    points = inHouse.filter((s) => s.team === winner).length;
-  }
-  return { team: winner, points, note: `${MATCH.teams[winner].name} scores ${points}` };
+  result.scoredBy = winnerTeam;
+  result.points = points;
+  result.blank = false;
+  result[winnerTeam] = points;
+  state.totalScore[winnerTeam] += points;
+  state.endScores.push(result);
+  return result;
 }
 
 function finishEnd(state) {
   const result = scoreEnd(state);
-  state.endScores[state.end - 1] = [0, 0];
-  if (result.team !== null && result.points > 0) {
-    state.endScores[state.end - 1][result.team] = result.points;
-    state.totals[result.team] += result.points;
-    // Hammer rule: team that scored gives up hammer; if blank, hammer stays.
-    state.hammer = result.team === 0 ? 1 : 0;
-    state.lastScore = result;
-    state.message = `End ${state.end}: ${result.note}. ${MATCH.teams[state.hammer].name} gets hammer.`;
+  if (result.blank) {
+    // Blank end: hammer stays with same team.
+    state.message = `End ${state.end}: blank. Hammer stays ${TEAM_INFO[state.hammer].name}.`;
   } else {
-    state.lastScore = result;
-    // blank end: hammer unchanged
-    state.message = `End ${state.end}: blank. ${MATCH.teams[state.hammer].name} keeps hammer.`;
+    state.message = `End ${state.end}: ${TEAM_INFO[result.scoredBy].name} scores ${result.points}.`;
+    // Hammer goes to team that did NOT score.
+    state.hammer = otherTeam(result.scoredBy);
   }
-  state.phase = PHASE.SCORE;
+  state.messageTimer = 2.8;
+  state.phase = PHASE.END_SCORE;
 }
 
-export function advanceAfterScore(state) {
-  if (state.phase !== PHASE.SCORE) return;
-  if (state.end >= MATCH.ends) {
-    finishMatch(state);
+export function advanceAfterEndScore(state) {
+  if (state.phase !== PHASE.END_SCORE) return;
+  if (state.end >= state.endsTotal) {
+    finishGame(state);
     return;
   }
   state.end += 1;
-  resetEnd(state);
-  const hammerName = MATCH.teams[state.hammer].name;
-  state.message = `End ${state.end}: ${MATCH.teams[state.turn].name} throws first. ${hammerName} has hammer.`;
+  beginEnd(state);
 }
 
-function finishMatch(state) {
+function finishGame(state) {
   state.phase = PHASE.GAME_OVER;
-  const [a, b] = state.totals;
-  if (a > b) state.winner = 0;
-  else if (b > a) state.winner = 1;
-  else state.winner = 'tie';
-  if (state.winner === 'tie') state.message = `Game over: tie ${a}-${b}.`;
-  else state.message = `Game over: ${MATCH.teams[state.winner].name} wins ${a}-${b}!`;
+  const r = state.totalScore.red;
+  const y = state.totalScore.yellow;
+  if (r === y) {
+    // Extra-end tiebreaker in real curling; we resolve with a draw-to-button shootout for simplicity.
+    state.winner = 'tie';
+    state.message = `Game over: ${r}–${y} tie.`;
+  } else {
+    state.winner = r > y ? TEAM.RED : TEAM.YELLOW;
+    state.message = `Game over: ${TEAM_INFO[state.winner].name} wins ${Math.max(r, y)}–${Math.min(r, y)}.`;
+  }
+  state.messageTimer = 99;
 }
 
-/** Called after physics resolves a shot. */
-function onShotSettled(state) {
-  // Remove stones that are out of play (kept marked but no longer simulated; leave for render until end reset)
-  // Determine next action: next stone or end scoring.
-  const totalThrown = state.thrown[0] + state.thrown[1];
-  if (totalThrown >= stonesInEndTotal()) {
-    finishEnd(state);
-    return;
-  }
-  // Next turn: alternate, respecting remaining stones.
-  const other = state.turn === 0 ? 1 : 0;
-  if (state.thrown[other] < MATCH.stonesPerTeam) state.turn = other;
-  else state.turn = state.turn; // same team throws remaining
-  state.spin = state.turn === 0 ? 1 : -1;
-  state.sweeping = false;
-  state.sweepBudget = SWEEP.budget;
-  state.runningId = -1;
-  state.phase = PHASE.AIM;
-  const hammerMark = state.turn === state.hammer ? ' (hammer)' : '';
-  state.message = `${MATCH.teams[state.turn].name}${hammerMark} to throw - stone ${state.thrown[state.turn] + 1} of ${MATCH.stonesPerTeam}`;
-}
+export function stepGame(state, dt) {
+  if (state.messageTimer > 0) state.messageTimer = Math.max(0, state.messageTimer - dt);
 
-/**
- * Main per-frame update. dt is fixed STEP. direction/aimDir are input intents.
- * Returns an object of events for UI/sound hooks.
- */
-export function stepMatch(state, dt, input) {
-  const events = { settled: false, scored: false, gameOver: false, hit: false };
-
-  if (state.phase === PHASE.AIM) {
-    if (input.aimDir) adjustAim(state, input.aimDir);
-    if (input.powerNudge) nudgePower(state, input.powerNudge);
-    if (input.toggleSpin) toggleSpin(state);
-    if (input.confirm) beginDelivery(state);
-    return events;
-  }
-
-  if (state.phase === PHASE.POWER) {
-    tickPowerMeter(state, dt);
-    if (input.confirm) lockPower(state);
-    return events;
-  }
-
-  if (state.phase === PHASE.SWEEP) {
-    // Sweeping only affects the running stone and only while budget remains.
-    const running = state.stones.find((s) => s.id === state.runningId);
-    const canSweep = running && running.inPlay && !wouldStop(running) && state.sweepBudget > 0;
-    state.sweeping = !!input.sweep && canSweep;
-    if (state.sweeping) {
-      state.sweepBudget -= SWEEP.drain * dt;
-      if (state.sweepBudget < 0) state.sweepBudget = 0;
-    }
-    if (running) {
-      running.sweeping = state.sweeping;
-      if (state.sweeping) recordSweep(running);
-    }
-    const beforeMoving = countMoving(state.stones);
-    stepStones(state.stones, dt);
-    const afterMoving = countMoving(state.stones);
-    if (afterMoving < beforeMoving) events.hit = true;
-    // If running stone stopped or went out, end sweeping phase once all stones settle.
-    if (allStopped(state.stones)) {
+  if (state.phase === PHASE.DELIVERY || state.phase === PHASE.SWEEP) {
+    const stone = getCurrentStone(state);
+    const moving = stepStones(state.stones, dt, state.sweeping && stone ? stone.id : null);
+    if (state.sweeping && (!stone || !stone.moving)) {
       state.sweeping = false;
-      state.phase = PHASE.SETTLE;
+      state.sweepPower = 0;
     }
-    return events;
-  }
-
-  if (state.phase === PHASE.SETTLE) {
-    // A small settle window (stones already stopped, but we keep phase explicit for clarity/animation).
-    onShotSettled(state);
-    events.settled = true;
-    if (state.phase === PHASE.SCORE) events.scored = true;
-    return events;
-  }
-
-  if (state.phase === PHASE.SCORE) {
-    if (input.confirm) {
-      const wasEnd = state.end;
-      advanceAfterScore(state);
-      if (state.phase === PHASE.GAME_OVER) events.gameOver = true;
-      else events.scored = wasEnd !== state.end;
+    if (!moving) {
+      // Shot settled.
+      enforceFreeGuardZone(state);
+      state.stonesThrown[state.nextTeam] += 1;
+      state.shotInEnd += 1;
+      state.sweeping = false;
+      state.sweepPower = 0;
+      state.phase = PHASE.SETTLED;
+      if (!state.pendingViolation) {
+        state.message = 'Stone settled.';
+        state.messageTimer = 0.8;
+      }
     }
-    return events;
-  }
-
-  if (state.phase === PHASE.GAME_OVER) {
-    if (input.confirm) {
-      resetMatch(state);
+  } else if (state.phase === PHASE.SETTLED) {
+    if (state.messageTimer <= 0) {
+      // Next shot or end.
+      state.nextTeam = otherTeam(state.nextTeam);
+      prepareNextShot(state);
     }
-    return events;
-  }
-
-  return events;
-}
-
-function countMoving(stones) {
-  let n = 0;
-  for (const s of stones) if (s.inPlay && !wouldStop(s)) n++;
-  return n;
-}
-
-function recordSweep(stone) {
-  // Keep a short trail for the brush visual; capped to avoid growth.
-  if (!stone.trail) stone.trail = [];
-  const last = stone.trail[stone.trail.length - 1];
-  const dx = last ? stone.x - last.x : 999;
-  const dy = last ? stone.y - last.y : 999;
-  if (dx * dx + dy * dy > 36) {
-    stone.trail.push({ x: stone.x, y: stone.y - STONE.radius - 4 });
-    if (stone.trail.length > 40) stone.trail.shift();
+  } else if (state.phase === PHASE.END_SCORE) {
+    // waits for input to advance
   }
 }
 
-/** Convenience: current running stone, if any. */
-export function runningStone(state) {
-  return state.stones.find((s) => s.id === state.runningId) || null;
+export function setSweeping(state, on) {
+  if (!canSweep(state)) { state.sweeping = false; state.sweepPower = 0; return; }
+  state.sweeping = !!on;
+  state.sweepPower = on ? 1 : 0;
 }
 
-/** Stones still in play and on the sheet (for rendering). */
-export function activeStones(state) {
-  return state.stones.filter((s) => s.inPlay);
-}
-
-/** Score for a team. */
-export function totalFor(state, team) {
-  return state.totals[team];
+export function snapshotForHud(state) {
+  return {
+    phase: state.phase,
+    end: state.end,
+    endsTotal: state.endsTotal,
+    hammer: state.hammer,
+    nextTeam: state.nextTeam,
+    totalScore: { ...state.totalScore },
+    stonesThrown: { ...state.stonesThrown },
+    stonesRemaining: {
+      red: stonesRemaining(state, TEAM.RED),
+      yellow: stonesRemaining(state, TEAM.YELLOW),
+    },
+    aim: state.aim,
+    weight: state.weight,
+    spin: state.spin,
+    message: state.message,
+    winner: state.winner,
+  };
 }

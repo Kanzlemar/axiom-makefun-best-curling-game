@@ -3,103 +3,68 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Curling Club</title>
+<title>House Call Curling</title>
 <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div id="app">
-    <header id="hud" aria-label="Scoreboard">
+    <canvas id="sheet" aria-label="Curling sheet. Aim with mouse or arrow keys, set weight with up and down, toggle spin with T, deliver with Space or click, sweep by holding Space or mouse button while the stone slides." role="img"></canvas>
+
+    <div id="hud" aria-hidden="true">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <span class="dot red"></span><span class="dot yellow"></span>
-        </div>
-        <div>
-          <div class="brand-title">Curling Club</div>
-          <div class="brand-sub">4 ends · last stone counts</div>
-        </div>
+        <div class="eyebrow">MAKE.FUN CLUB</div>
+        <div class="title">HOUSE CALL</div>
+        <div class="subtitle">Curling</div>
       </div>
+
       <div class="scoreboard">
-        <div class="team team-red" id="team0">
+        <div class="team team-red">
           <span class="swatch red"></span>
-          <span class="team-name">Red</span>
-          <span class="hammer-mark" id="hammer0" title="Hammer (last stone)">HAMMER</span>
-          <span class="team-score" id="score0">0</span>
+          <span class="name">RED</span>
+          <span id="score-red" class="score">0</span>
+          <span id="remain-red" class="remain">4 stones</span>
+          <span id="hammer-red" class="hammer" title="Hammer">HAMMER</span>
         </div>
-        <div class="end-box">
-          <div class="end-label">END</div>
-          <div class="end-value"><span id="endNow">1</span><span class="end-of">/4</span></div>
+        <div class="endbox">
+          <div class="label">END</div>
+          <div id="end-num" class="end-num">1 / 8</div>
+          <div id="phase-label" class="phase">Aim your shot</div>
         </div>
-        <div class="team team-yellow" id="team1">
+        <div class="team team-yellow">
+          <span id="hammer-yellow" class="hammer" title="Hammer">HAMMER</span>
+          <span id="remain-yellow" class="remain">4 stones</span>
+          <span id="score-yellow" class="score">0</span>
+          <span class="name">YELLOW</span>
           <span class="swatch yellow"></span>
-          <span class="team-name">Yellow</span>
-          <span class="hammer-mark" id="hammer1" title="Hammer (last stone)">HAMMER</span>
-          <span class="team-score" id="score1">0</span>
-        </div>
-      </div>
-      <div class="shot-box">
-        <div class="shot-label">SHOT</div>
-        <div class="shot-value" id="shotCount">0 / 8</div>
-      </div>
-    </header>
-
-    <main id="main">
-      <div id="sheet-wrap">
-        <canvas id="game" width="470" height="1600" aria-label="Curling sheet: aim and deliver stones toward the house" role="img"></canvas>
-        <div id="overlay" class="overlay hidden" aria-live="polite">
-          <div class="overlay-card">
-            <div class="overlay-eyebrow" id="overlayEyebrow">Curling Club</div>
-            <h1 class="overlay-title" id="overlayTitle">Ready to curl</h1>
-            <p class="overlay-body" id="overlayBody"></p>
-            <div class="overlay-score" id="overlayScore"></div>
-            <p class="overlay-prompt" id="overlayPrompt">Press Space or click to start</p>
-          </div>
         </div>
       </div>
 
-      <aside id="side" aria-label="Controls and status">
-        <div class="panel">
-          <div class="panel-title">This shot</div>
-          <div class="turn-row">
-            <span class="turn-dot" id="turnDot"></span>
-            <span class="turn-text" id="turnText">Red to throw</span>
-          </div>
-          <div class="meter-block">
-            <div class="meter-label"><span>Weight</span><span id="powerLabel">Medium</span></div>
-            <div class="meter-track"><div class="meter-fill" id="powerFill"></div><div class="meter-tick" style="left:33%"></div><div class="meter-tick" style="left:66%"></div></div>
-          </div>
-          <div class="meter-block">
-            <div class="meter-label"><span>Spin</span><span id="spinLabel">In-turn</span></div>
-            <div class="spin-indicator">
-              <span class="spin-arrow" id="spinArrow">↻</span>
-              <span class="spin-note" id="spinNote">curls right</span>
-            </div>
-          </div>
-          <div class="meter-block">
-            <div class="meter-label"><span>Sweep</span><span id="sweepLabel">Ready</span></div>
-            <div class="meter-track sweep-track"><div class="meter-fill sweep-fill" id="sweepFill"></div></div>
-          </div>
-        </div>
+      <div class="controls-hint">
+        <span><kbd>Mouse</kbd>/<kbd>←→</kbd> aim</span>
+        <span><kbd>↑↓</kbd> weight</span>
+        <span><kbd>T</kbd> spin</span>
+        <span><kbd>Space</kbd>/<kbd>Click</kbd> deliver</span>
+        <span><kbd>Hold Space</kbd> sweep</span>
+      </div>
+    </div>
 
-        <div class="panel">
-          <div class="panel-title">Controls</div>
-          <ul class="controls">
-            <li><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd> <span>Aim</span></li>
-            <li><kbd>W</kbd><kbd>S</kbd> / <kbd>↑</kbd><kbd>↓</kbd> <span>Set weight</span></li>
-            <li><kbd>Space</kbd> <span>Lock aim / deliver / continue</span></li>
-            <li><kbd>Q</kbd> / <kbd>E</kbd> <span>Spin direction</span></li>
-            <li><kbd>Shift</kbd> / hold click <span>Sweep while stone runs</span></li>
-          </ul>
-          <p class="controls-note">Sweeping keeps a stone straighter and carries it farther. Use it to hold line or sneak into the house.</p>
-        </div>
+    <div id="message" aria-live="polite"></div>
 
-        <div class="panel message-panel">
-          <div class="panel-title">Call</div>
-          <p id="message" class="message">Aim at the house, then press Space to set weight.</p>
+    <div id="overlay" class="overlay">
+      <div class="card">
+        <div class="eyebrow">8-END MATCH</div>
+        <h1>HOUSE CALL</h1>
+        <p class="lead">A game of inches, ice, and nerve.</p>
+        <div class="rules">
+          <p><strong>Slide.</strong> Aim, set weight, pick curl, and deliver the stone.</p>
+          <p><strong>Sweep.</strong> Hold to reduce friction and keep the line straighter.</p>
+          <p><strong>Score.</strong> After 8 stones each, closest stones to the button score. Hammer throws last.</p>
         </div>
-      </aside>
-    </main>
+        <button id="start-btn" class="action">Throw First Stone</button>
+        <p class="small">Mouse or keyboard. No downloads. No network.</p>
+      </div>
+    </div>
   </div>
-  <p id="status" role="status" aria-live="polite"></p>
   <script type="module" src="./src/main.js"></script>
 </body>
 </html>

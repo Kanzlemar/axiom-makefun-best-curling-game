@@ -127,16 +127,16 @@ export function resolveCollision(a, b) {
   const rvx = a.vx - b.vx;
   const rvy = a.vy - b.vy;
   const velAlongNormal = rvx * nx + rvy * ny;
-  if (velAlongNormal <= 0) {
-    // Transfer momentum / impulse.
+  if (velAlongNormal > 0) {
+    // Transfer momentum / impulse along normal from a to b.
     const restitution = 0.92;
-    const impulse = -(1 + restitution) * velAlongNormal / 2;
+    const impulse = (1 + restitution) * velAlongNormal / 2;
     const ix = impulse * nx;
     const iy = impulse * ny;
-    a.vx += ix;
-    a.vy += iy;
-    b.vx -= ix;
-    b.vy -= iy;
+    a.vx -= ix;
+    a.vy -= iy;
+    b.vx += ix;
+    b.vy += iy;
     a.stopped = false;
     b.stopped = false;
     a.delivered = true;

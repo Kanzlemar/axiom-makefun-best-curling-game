@@ -63,7 +63,7 @@ export function distanceToButton(stone) {
 }
 
 export function inHouse(stone) {
-  return distanceToButton(stone) <= HOUSE.radii[0] + STONE.radius * 0.15;
+  return distanceToButton(stone) <= HOUSE.radii[0] + STONE.radius;
 }
 
 export function inPlay(stone) {

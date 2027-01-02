@@ -1,212 +1,197 @@
-import { render, syncHud } from './render.js';
+import { SHEET, STONE } from './physics.js';
 import {
-  PHASE,
-  confirmAim,
+  SHOT_PHASE,
   createInitialState,
-  loadDemoMidEnd,
-  releaseStone,
+  deliverStone,
+  loadEndDemo,
+  loadMidEndDemo,
+  nudgeAim,
   setAim,
   setSweeping,
-  startGame,
-  toggleTurn,
-  update,
+  startMatch,
+  stepMatch,
+  toggleSpin,
 } from './state.js';
+import { render } from './render.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const state = createInitialState();
 
-const params = new URLSearchParams(window.location.search);
-const demo = params.get('demo');
-const shot = params.get('shot');
-const seed = Number.parseInt(params.get('seed') || '7', 10) || 7;
-
-const state = createInitialState(seed);
+const VIEW = { x: 470, y: 44, scale: 0.4 };
 const keys = new Set();
 let pointerDown = false;
 let lastTime = 0;
-let accumulator = 0;
-const FIXED = 1 / 60;
 
-function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = 1280;
-  const h = 800;
-  canvas.width = Math.floor(w * dpr);
-  canvas.height = Math.floor(h * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-}
-
-function canvasPoint(event) {
+function toSheet(clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
+  const px = ((clientX - rect.left) / rect.width) * canvas.width;
+  const py = ((clientY - rect.top) / rect.height) * canvas.height;
   return {
-    x: ((event.clientX - rect.left) / rect.width) * 1280,
-    y: ((event.clientY - rect.top) / rect.height) * 800,
+    x: SHEET.left + (px - VIEW.x) / VIEW.scale,
+    y: SHEET.top + (py - VIEW.y) / VIEW.scale,
   };
 }
 
-function aimFromPointer(event) {
-  const p = canvasPoint(event);
-  const minX = 330;
-  const maxX = 690;
-  const t = (p.x - minX) / (maxX - minX);
-  const aim = (Math.max(0, Math.min(1, t)) - 0.5) * 2;
-  setAim(state, aim - state.aim);
+function updateStatus() {
+  const hammer = state.hammer === 'red' ? 'Red' : 'Yellow';
+  const next = state.nextTeam === 'red' ? 'Red' : 'Yellow';
+  statusEl.textContent = `End ${state.endNumber}. Hammer ${hammer}. ${next} to throw. Score Red ${state.score.red}, Yellow ${state.score.yellow}. ${state.message}`;
 }
 
-function handlePrimaryAction() {
-  if (state.phase === PHASE.aiming || state.phase === PHASE.title || state.phase === PHASE.gameOver) {
-    confirmAim(state);
+function syncSweep() {
+  const sweeping = (pointerDown || keys.has('Space')) && state.phase === SHOT_PHASE.SWEEP;
+  setSweeping(state, sweeping);
+}
+
+function handleAction() {
+  if (state.phase === SHOT_PHASE.AIM) {
+    deliverStone(state); // locks aim first
+  } else if (state.phase === SHOT_PHASE.POWER) {
+    deliverStone(state);
+  }
+  syncSweep();
+  updateStatus();
+}
+
+function restart() {
+  startMatch(state);
+  updateStatus();
+}
+
+function bootFromQuery() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('demo') === 'midend' || params.get('shot') === 'mid' || params.get('shot') === 'play') {
+    loadMidEndDemo(state);
+    updateStatus();
     return;
   }
-  if (state.phase === PHASE.power) {
-    releaseStone(state);
+  if (params.get('shot') === 'end') {
+    loadEndDemo(state);
+    updateStatus();
+    return;
   }
+  startMatch(state);
+  if (params.get('shot') === 'start') {
+    state.message = 'Red to throw first. Yellow holds hammer. Aim, lock weight, then sweep.';
+  }
+  updateStatus();
 }
 
-function onKeyDown(event) {
+canvas.addEventListener('mousemove', (event) => {
+  const p = toSheet(event.clientX, event.clientY);
+  if (state.phase === SHOT_PHASE.AIM) {
+    setAim(state, p.x - SHEET.centerX - state.aim);
+  }
+  if (state.phase === SHOT_PHASE.POWER) {
+    const t = 1 - Math.min(1, Math.max(0, (p.y - 850) / (STONE.launchY - 850)));
+    state.power = 0.2 + t * 0.8;
+  }
+});
+
+canvas.addEventListener('mousedown', (event) => {
+  event.preventDefault();
+  pointerDown = true;
+  if (state.phase === SHOT_PHASE.SWEEP) {
+    syncSweep();
+    return;
+  }
+  handleAction();
+});
+
+window.addEventListener('mouseup', () => {
+  pointerDown = false;
+  syncSweep();
+});
+
+canvas.addEventListener('mouseleave', () => {
+  pointerDown = false;
+  syncSweep();
+});
+
+canvas.addEventListener('touchstart', (event) => {
+  const touch = event.changedTouches[0];
+  if (!touch) return;
+  pointerDown = true;
+  const p = toSheet(touch.clientX, touch.clientY);
+  if (state.phase === SHOT_PHASE.AIM) setAim(state, p.x - SHEET.centerX - state.aim);
+  handleAction();
+  event.preventDefault();
+}, { passive: false });
+
+window.addEventListener('touchend', () => {
+  pointerDown = false;
+  syncSweep();
+}, { passive: false });
+
+window.addEventListener('keydown', (event) => {
   if (event.repeat) return;
   keys.add(event.code);
-  if (event.code === 'Space' || event.code === 'Enter') {
-    event.preventDefault();
-    if (state.phase === PHASE.running) {
-      setSweeping(state, true);
-    } else {
-      handlePrimaryAction();
-    }
-  }
-  if (event.code === 'KeyQ' || event.code === 'KeyE') {
-    toggleTurn(state);
-  }
+
   if (event.code === 'KeyR') {
-    startGame(state);
+    restart();
+    event.preventDefault();
+    return;
   }
-}
-
-function onKeyUp(event) {
-  keys.delete(event.code);
+  if (event.code === 'KeyM') {
+    loadMidEndDemo(state);
+    updateStatus();
+    event.preventDefault();
+    return;
+  }
+  if (event.code === 'KeyS') {
+    toggleSpin(state);
+    updateStatus();
+    event.preventDefault();
+    return;
+  }
   if (event.code === 'Space' || event.code === 'Enter') {
-    if (state.phase === PHASE.running) setSweeping(state, false);
+    if (state.phase === SHOT_PHASE.SWEEP) {
+      syncSweep();
+    } else {
+      handleAction();
+    }
+    event.preventDefault();
+    return;
   }
-}
+  if (event.code === 'ArrowLeft' || event.code === 'KeyA') {
+    nudgeAim(state, -1);
+    event.preventDefault();
+  }
+  if (event.code === 'ArrowRight' || event.code === 'KeyD') {
+    nudgeAim(state, 1);
+    event.preventDefault();
+  }
+  if (event.code === 'ArrowUp' || event.code === 'KeyW') {
+    if (state.phase === SHOT_PHASE.POWER) state.power = Math.min(1, state.power + 0.04);
+    event.preventDefault();
+  }
+  if (event.code === 'ArrowDown') {
+    if (state.phase === SHOT_PHASE.POWER) state.power = Math.max(0.2, state.power - 0.04);
+    event.preventDefault();
+  }
+});
 
-function onPointerMove(event) {
-  if (state.phase === PHASE.aiming || state.phase === PHASE.power) {
-    aimFromPointer(event);
-  }
-}
+window.addEventListener('keyup', (event) => {
+  keys.delete(event.code);
+  syncSweep();
+});
 
-function onPointerDown(event) {
-  pointerDown = true;
-  canvas.setPointerCapture?.(event.pointerId);
-  if (state.phase === PHASE.aiming) {
-    aimFromPointer(event);
-    confirmAim(state);
-  } else if (state.phase === PHASE.power) {
-    aimFromPointer(event);
-    releaseStone(state);
-  } else if (state.phase === PHASE.running) {
-    setSweeping(state, true);
-  } else if (state.phase === PHASE.title || state.phase === PHASE.gameOver) {
-    handlePrimaryAction();
-  }
-}
+function frame(time) {
+  const dt = Math.min(0.05, (time - lastTime) / 1000 || 0);
+  lastTime = time;
 
-function onPointerUp() {
-  pointerDown = false;
-  if (state.phase === PHASE.running) setSweeping(state, false);
-}
+  if (keys.has('ArrowLeft') || keys.has('KeyA')) nudgeAim(state, -dt * 18);
+  if (keys.has('ArrowRight') || keys.has('KeyD')) nudgeAim(state, dt * 18);
 
-function applyHeldInput(dt) {
-  if (state.phase === PHASE.aiming || state.phase === PHASE.power) {
-    let dir = 0;
-    if (keys.has('ArrowLeft') || keys.has('KeyA')) dir -= 1;
-    if (keys.has('ArrowRight') || keys.has('KeyD')) dir += 1;
-    if (dir !== 0) setAim(state, dir * dt * 0.9);
-  }
-  if (state.phase === PHASE.running) {
-    const sweep = keys.has('Space') || keys.has('Enter') || pointerDown;
-    setSweeping(state, sweep);
-  }
-}
-
-function frame(now) {
-  const dt = Math.min(0.05, (now - lastTime) / 1000 || FIXED);
-  lastTime = now;
-  accumulator += dt;
-  while (accumulator >= FIXED) {
-    applyHeldInput(FIXED);
-    update(state, FIXED);
-    accumulator -= FIXED;
-  }
+  syncSweep();
+  stepMatch(state, dt);
   render(ctx, state);
-  syncHud(state);
+
   requestAnimationFrame(frame);
 }
 
-function bootShotMode() {
-  if (demo === 'midend' || shot === 'midend' || shot === 'play') {
-    loadDemoMidEnd(state);
-  } else if (shot === 'end' || shot === 'gameover') {
-    loadDemoMidEnd(state);
-    state.phase = PHASE.gameOver;
-    state.end = 3;
-    state.scores.red = [2, 0, 1];
-    state.scores.yellow = [0, 1, 0];
-    state.total.red = 3;
-    state.total.yellow = 1;
-    state.winner = 'red';
-    state.hammer = 'yellow';
-    state.sweeping = false;
-    state.currentStone = null;
-    for (const stone of state.stones) {
-      stone.vx = 0;
-      stone.vy = 0;
-      stone.swept = 0;
-    }
-    state.message = 'Red wins 3-1. A steal in end 2 made the difference.';
-    state.messageTimer = 99;
-  } else {
-    loadDemoMidEnd(state);
-    state.phase = PHASE.aiming;
-    state.sweeping = false;
-    if (state.currentStone) {
-      state.currentStone.active = false;
-      state.currentStone.removed = false;
-      state.currentStone = null;
-    }
-    state.turnTeam = 'red';
-    state.shotNumber = 4;
-    state.aim = -0.18;
-    state.turnDir = 1;
-    state.message = 'Red to draw behind cover. Yellow holds hammer.';
-    state.messageTimer = 99;
-  }
-  render(ctx, state);
-  syncHud(state);
-  window.__shotReady = true;
-  window.__gameState = state;
-}
-
-function boot() {
-  resize();
-  window.addEventListener('resize', resize);
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerdown', onPointerDown);
-  window.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-
-  if (demo || shot) {
-    bootShotMode();
-    return;
-  }
-
-  state.phase = PHASE.title;
-  requestAnimationFrame((now) => {
-    lastTime = now;
-    requestAnimationFrame(frame);
-  });
-}
-
-boot();
+bootFromQuery();
+render(ctx, state);
+requestAnimationFrame(frame);

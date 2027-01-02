@@ -325,6 +325,15 @@ function updateRunning(state, dt) {
   }
   if (!anyStoneMoving(state.stones)) {
     state.sweeping = false;
+    if (current && current.active && !current.removed && current.y > SHEET.hogFar + STONE.radius) {
+      current.active = false;
+      current.removed = true;
+      current.vx = 0;
+      current.vy = 0;
+      current.spin = 0;
+      state.message = "Hogged stone removed (short of hog line).";
+      state.messageTimer = 2.0;
+    }
     prepareNextShot(state);
   }
 }
